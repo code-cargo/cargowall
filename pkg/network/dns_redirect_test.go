@@ -27,11 +27,15 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"github.com/mdlayher/netlink"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -205,7 +209,7 @@ func TestRedirectChains_Order(t *testing.T) {
 	}
 	target := func(rule []expr.Any) net.IP { return net.IP(rule[len(rule)-3].(*expr.Immediate).Data) }
 
-	chains := redirectChains(false, containerListeners{})
+	chains := redirectChains(false, containerListeners{}, nil)
 	if len(chains) != 2 || chains[0].name != "output" || chains[1].name != "input" {
 		t.Fatalf("without a bridge want output and input chains, got %+v", chains)
 	}
@@ -224,7 +228,7 @@ func TestRedirectChains_Order(t *testing.T) {
 		}
 	}
 
-	chains = redirectChains(true, containerListeners{})
+	chains = redirectChains(true, containerListeners{}, nil)
 	if returns, dnats, _, order := kinds(chains[0].rules); returns != 2 || dnats != 8 || order != "RRNNNNNNNN" {
 		t.Errorf("IPv6 output rules = %q, want the 2 mark returns ahead of 8 DNATs", order)
 	}
@@ -238,7 +242,7 @@ func TestRedirectChains_Order(t *testing.T) {
 	}
 
 	both := containerListeners{v4: net.IP(ContainerDNSIPv4.AsSlice()), v6: net.IP(ContainerDNSIPv6.AsSlice())}
-	chains = redirectChains(false, both)
+	chains = redirectChains(false, both, nil)
 	if len(chains) != 3 || chains[2].name != "prerouting" || chains[2].priority != -101 {
 		t.Fatalf("with a container listener want prerouting at -101 third, and no other chain, got %+v", chains)
 	}
@@ -255,7 +259,7 @@ func TestRedirectChains_Order(t *testing.T) {
 		t.Errorf("input rules = %q, want the 2 sport-53 guards alone", order)
 	}
 
-	chains = redirectChains(true, both)
+	chains = redirectChains(true, both, nil)
 	if _, _, drops, order := kinds(chains[2].rules); order != "NNNNNNNN" || drops != 0 {
 		t.Errorf("IPv6 prerouting rules = %q, want 4 IPv4 DNATs, then 4 IPv6 ones, and no drop", order)
 	}
@@ -270,13 +274,74 @@ func TestRedirectChains_Order(t *testing.T) {
 
 	// A family whose listener the proxy does not hold gets no rule at all,
 	// neither a DNAT nor a drop.
-	chains = redirectChains(true, containerListeners{v6: both.v6})
+	chains = redirectChains(true, containerListeners{v6: both.v6}, nil)
 	if _, dnats, drops, _ := kinds(chains[2].rules); dnats != 4 || drops != 0 {
 		t.Errorf("with the IPv6 listener alone prerouting has %d DNATs and %d drops, want its 4 DNATs", dnats, drops)
 	}
-	if chains = redirectChains(false, containerListeners{v6: both.v6}); len(chains) != 2 {
+	if chains = redirectChains(false, containerListeners{v6: both.v6}, nil); len(chains) != 2 {
 		t.Errorf("an ip table has no IPv6 to redirect, so the IPv6 listener alone adds no chain, got %+v", chains)
 	}
+}
+
+// With a zone for the proxy's own queries the table gains rawoutput, last,
+// so the other chains stand as they do without it: a filter chain on
+// locally generated packets that runs ahead of conntrack and behind raw,
+// whose two rules, UDP and TCP, match the proxy's marked port-53 queries
+// and nothing else, read no address (so they hold for IPv6 as they are),
+// and put the flow in the zone in its original direction. Encoded, the
+// statement carries that direction as the one byte the kernel reads.
+func TestRedirectChains_OwnZone(t *testing.T) {
+	ownZone := ctOriginalZone(expr.CtKeyZONE, DNSProxyCtZone)
+	both := containerListeners{v4: net.IP(ContainerDNSIPv4.AsSlice()), v6: net.IP(ContainerDNSIPv6.AsSlice())}
+	for _, ipv6 := range []bool{false, true} {
+		without := redirectChains(ipv6, both, nil)
+		chains := redirectChains(ipv6, both, ownZone)
+		require.Len(t, chains, len(without)+1)
+		for i, c := range without {
+			require.Equal(t, c.name, chains[i].name, "the zone must not reorder the other chains")
+			require.Len(t, chains[i].rules, len(c.rules), "the zone must not change chain %s", c.name)
+		}
+		raw := chains[len(chains)-1]
+		require.Equal(t, "rawoutput", raw.name)
+		require.Equal(t, "filter", raw.kind)
+		require.EqualValues(t, unix.NF_INET_LOCAL_OUT, raw.hook)
+		require.Less(t, raw.priority, int32(-200), "the zone is read by conntrack, at -200")
+		require.Greater(t, raw.priority, int32(-300), "a host's own notrack at raw comes first")
+		require.Len(t, raw.rules, 2, "one rule for UDP and one for TCP")
+		for i, proto := range []byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
+			rule := raw.rules[i]
+			want := slices.Concat(l4proto(proto), port(dstPort, 53), markIs(DNSProxyFWMark), ownZone)
+			require.Equal(t, want, rule, "ipv6 %v rule %d", ipv6, i)
+		}
+	}
+
+	set := ownZone[len(ownZone)-1]
+	b, err := marshalExpr(familyInet, set)
+	require.NoError(t, err)
+	attrs, err := netlink.UnmarshalAttributes(b)
+	require.NoError(t, err)
+	require.Len(t, attrs, 2)
+	require.Equal(t, "ct\x00", string(attrs[0].Data))
+	data, err := netlink.UnmarshalAttributes(attrs[1].Data)
+	require.NoError(t, err)
+	got := map[uint16][]byte{}
+	for _, a := range data {
+		got[a.Type] = a.Data
+	}
+	require.Equal(t, map[uint16][]byte{
+		unix.NFTA_CT_KEY:       {0, 0, 0, unix.NFT_CT_ZONE},
+		unix.NFTA_CT_SREG:      {0, 0, 0, 1},
+		unix.NFTA_CT_DIRECTION: {ipCtDirOriginal},
+	}, got)
+	require.Equal(t, binaryutil.NativeEndian.PutUint16(DNSProxyCtZone), ownZone[0].(*expr.Immediate).Data)
+
+	// Every other expression is still the library's encoding.
+	read := &expr.Ct{Register: 1, Key: expr.CtKeySTATE}
+	want, err := expr.Marshal(byte(familyInet), read)
+	require.NoError(t, err)
+	b, err = marshalExpr(familyInet, read)
+	require.NoError(t, err)
+	require.Equal(t, want, b)
 }
 
 // A container DNS address's guard, in a table of its family: input drops
@@ -425,7 +490,8 @@ func TestOwnedAddrs_DockerBridgeUplinkWarned(t *testing.T) {
 // carry no such match.
 func TestRedirectChains_FamilyGated(t *testing.T) {
 	both := containerListeners{v4: net.IP(ContainerDNSIPv4.AsSlice()), v6: net.IP(ContainerDNSIPv6.AsSlice())}
-	for _, c := range redirectChains(true, both) {
+	ownZone := ctOriginalZone(expr.CtKeyZONE, DNSProxyCtZone)
+	for _, c := range redirectChains(true, both, ownZone) {
 		for i, rule := range c.rules {
 			var want byte
 			for _, e := range rule {
@@ -451,7 +517,7 @@ func TestRedirectChains_FamilyGated(t *testing.T) {
 			}
 		}
 	}
-	for _, c := range redirectChains(false, both) {
+	for _, c := range redirectChains(false, both, ownZone) {
 		for i, rule := range c.rules {
 			for _, e := range rule {
 				if m, ok := e.(*expr.Meta); ok && m.Key == expr.MetaKeyNFPROTO {

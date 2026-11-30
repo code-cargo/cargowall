@@ -70,6 +70,14 @@ func TestParseConntrackTupleOrig_RoundTrip(t *testing.T) {
 		if !ok || got != want {
 			t.Fatalf("zoned round-trip mismatch: ok=%v got %+v want %+v", ok, got, want)
 		}
+
+		// So does a zone of the original direction alone, which the kernel
+		// carries inside the tuple: the redirect's own flows are in one.
+		want.zone, want.origZone = 0, DNSProxyCtZone
+		got, ok = parseConntrackTupleOrig(tupleOrigPayload(t, want))
+		if !ok || got != want {
+			t.Fatalf("original-direction zone round-trip mismatch: ok=%v got %+v want %+v", ok, got, want)
+		}
 	}
 }
 

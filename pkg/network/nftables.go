@@ -220,6 +220,51 @@ func verdict(kind expr.VerdictKind) []expr.Any {
 	return []expr.Any{&expr.Verdict{Kind: kind}}
 }
 
+// ctOriginalZone puts the flow a packet starts in conntrack zone zone, in
+// its original direction alone (nft's "ct original zone set"): the packet
+// matches only entries made in that zone, and the entry it makes is found
+// by no packet outside it, while the flow's replies, which carry no zone,
+// still find that entry by its reply tuple. It takes effect only in a chain
+// that runs ahead of conntrack. key is NFT_CT_ZONE; a test passes one the
+// kernel refuses, to stand in for a kernel built without conntrack zones.
+func ctOriginalZone(key expr.CtKey, zone uint16) []expr.Any {
+	return []expr.Any{
+		&expr.Immediate{Register: 1, Data: binaryutil.NativeEndian.PutUint16(zone)},
+		&expr.Ct{Register: 1, SourceRegister: true, Key: key, Direction: ipCtDirOriginal},
+	}
+}
+
+// ipCtDirOriginal is IP_CT_DIR_ORIGINAL (include/uapi/linux/netfilter/
+// nf_conntrack_tuple_common.h).
+const ipCtDirOriginal = 0
+
+// marshalExpr is e as one element of a rule's expression list.
+// google/nftables encodes every expression but a ct statement that sets a
+// key: there it writes a direction only for the address and port keys,
+// which cannot be set, and as four bytes where the kernel reads one. A zone
+// set without its direction would hold both directions of the flow, and the
+// flow's replies, which arrive in no zone, would never find it. So that one
+// is encoded here, with its direction always written.
+func marshalExpr(fam tableFamily, e expr.Any) ([]byte, error) {
+	ct, ok := e.(*expr.Ct)
+	if !ok || !ct.SourceRegister {
+		return expr.Marshal(byte(fam), e)
+	}
+	data := netlink.NewAttributeEncoder()
+	data.ByteOrder = binary.BigEndian
+	data.Uint32(unix.NFTA_CT_KEY, uint32(ct.Key))
+	data.Uint32(unix.NFTA_CT_SREG, ct.Register)
+	data.Uint8(unix.NFTA_CT_DIRECTION, uint8(ct.Direction))
+	b, err := data.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return netlink.MarshalAttributes([]netlink.Attribute{
+		{Type: unix.NFTA_EXPR_NAME, Data: []byte("ct\x00")},
+		{Type: unix.NLA_F_NESTED | unix.NFTA_EXPR_DATA, Data: b},
+	})
+}
+
 // redirectChain is one base chain of a table, the redirect's or a guard's,
 // and its rules, in order.
 type redirectChain struct {
@@ -284,7 +329,7 @@ func chainMsgs(fam tableFamily, table string, c redirectChain) ([]netlink.Messag
 			ae.String(unix.NFTA_RULE_CHAIN, c.name)
 			ae.Nested(unix.NFTA_RULE_EXPRESSIONS, func(list *netlink.AttributeEncoder) error {
 				for _, e := range exprs {
-					b, err := expr.Marshal(byte(fam), e)
+					b, err := marshalExpr(fam, e)
 					if err != nil {
 						return err
 					}

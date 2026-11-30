@@ -56,7 +56,7 @@ type ICMPKind uint8
 
 const (
 	ICMPOther   ICMPKind = iota // neither: router advertisement, an unassigned type
-	ICMPRequest                 // echo, router solicitation, timestamp, information, address mask requests
+	ICMPRequest                 // echo, router solicitation, timestamp, information, address mask, extended echo requests
 	ICMPReply                   // the replies to those
 	ICMPError                   // answers a packet it quotes: unreachable, source quench, redirect, time exceeded, parameter problem
 )
@@ -80,9 +80,9 @@ func (k ICMPKind) String() string {
 // denial is not decided here.
 func ClassifyICMP(icmpType uint8) ICMPKind {
 	switch icmpType {
-	case 8, 10, 13, 15, 17:
+	case 8, 10, 13, 15, 17, 42:
 		return ICMPRequest
-	case 0, 14, 16, 18:
+	case 0, 14, 16, 18, 43:
 		return ICMPReply
 	case 3, 4, 5, 11, 12:
 		return ICMPError
@@ -91,7 +91,7 @@ func ClassifyICMP(icmpType uint8) ICMPKind {
 	}
 }
 
-// icmpTypeNames are the ICMPv4 types' short names (RFC 792, 950, 1256).
+// icmpTypeNames are the ICMPv4 types' short names (RFC 792, 950, 1256, 8335).
 var icmpTypeNames = map[uint8]string{
 	0:  "echo-reply",
 	3:  "destination-unreachable",
@@ -108,6 +108,8 @@ var icmpTypeNames = map[uint8]string{
 	16: "information-reply",
 	17: "address-mask-request",
 	18: "address-mask-reply",
+	42: "extended-echo-request", // RFC 8335
+	43: "extended-echo-reply",
 }
 
 // unreachableCodeNames name destination-unreachable's codes (RFC 792, 1122,

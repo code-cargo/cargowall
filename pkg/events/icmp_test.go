@@ -143,7 +143,7 @@ func TestClassifyICMP(t *testing.T) {
 	for typ, want := range map[uint8]ICMPKind{
 		0: ICMPReply, 3: ICMPError, 4: ICMPError, 5: ICMPError, 8: ICMPRequest, 9: ICMPOther, 10: ICMPRequest,
 		11: ICMPError, 12: ICMPError, 13: ICMPRequest, 14: ICMPReply, 15: ICMPRequest, 16: ICMPReply,
-		17: ICMPRequest, 18: ICMPReply, 42: ICMPOther, 255: ICMPOther,
+		17: ICMPRequest, 18: ICMPReply, 42: ICMPRequest, 43: ICMPReply, 44: ICMPOther, 255: ICMPOther,
 	} {
 		assert.Equal(t, want, ClassifyICMP(typ), "type %d", typ)
 	}
@@ -156,7 +156,8 @@ func TestICMPName(t *testing.T) {
 	assert.Equal(t, "port-unreachable", icmpName(3, 3))
 	assert.Equal(t, "destination-unreachable", icmpName(3, 15))
 	assert.Equal(t, "time-exceeded", icmpName(11, 0))
-	assert.Equal(t, "type-42", icmpName(42, 0))
+	assert.Equal(t, "extended-echo-request", icmpName(42, 0))
+	assert.Equal(t, "type-44", icmpName(44, 0))
 }
 
 func TestICMPDetailSummary(t *testing.T) {
@@ -414,4 +415,37 @@ func TestICMPAnswersZeroValue(t *testing.T) {
 	require.True(t, a.kernelAnswer(d, BpfEventFlagICMPRawSock, true, true))
 	a.report("10.0.0.1", "192.0.2.1", func() string { return "192.0.2.1" }, d, slog.New(slog.DiscardHandler))
 	assert.Equal(t, uint64(1), a.Dropped())
+}
+
+// orderEnricher records whether the record was already named when
+// enrichment ran.
+type orderEnricher struct{ namedAtEnrich *bool }
+
+func (e orderEnricher) Enrich(a *AuditEvent, _ *BpfBlockedEvent) { *e.namedAtEnrich = a.DstHostname != "" }
+
+// Every event but an ICMP answer candidate is named, then enriched, as on
+// main: the naming gives the origin reader time to insert a fresh record.
+// A candidate is enriched first, and named only if it has an owner.
+func TestProcessEvent_EnrichmentOrder(t *testing.T) {
+	run := func(ev BpfBlockedEvent) bool {
+		var named bool
+		auditLogger, err := NewAuditLogger(filepath.Join(t.TempDir(), "audit.jsonl"), false)
+		require.NoError(t, err)
+		defer auditLogger.Close()
+		cm := config.NewConfigManager()
+		require.NoError(t, cm.LoadConfigFromRules(nil, config.ActionDeny))
+		cm.UpdateDNSMapping("edge.example", "34.254.26.219")
+		answers := NewICMPAnswers()
+		answers.SetOwnersComplete(true)
+		reverseDNS.reset()
+		processEvent(makeBpfEvent(ev), cm, nil, auditLogger, nil, nil, newTestLogger(), orderEnricher{&named}, answers)
+		return named
+	}
+	tcp := BpfBlockedEvent{
+		IpVersion: 4, IpProto: unix.IPPROTO_TCP, SrcIp: ipv4ToUint32("10.1.0.118"),
+		DstIp: ipv4ToUint32("34.254.26.219"), SrcPort: 40000, DstPort: 443,
+	}
+	assert.True(t, run(tcp), "a TCP denial: named, then enriched")
+	assert.True(t, run(kernelAnswer(BpfEventFlagICMP, [16]byte{8})), "an ICMP request: named, then enriched")
+	assert.False(t, run(kernelAnswer(allQuoted, portUnreachable)), "an answer candidate: enriched first")
 }

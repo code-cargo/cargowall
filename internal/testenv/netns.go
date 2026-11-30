@@ -17,11 +17,14 @@
 package testenv
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -36,6 +39,16 @@ func VethPair(t *testing.T, prefix string) (a, b string) {
 	if _, err := exec.LookPath("ip"); err != nil {
 		SkipUnlessStrict(t, "needs iproute2's ip")
 	}
+	// One a run that died left behind, its process gone, is no one's.
+	for _, side := range []string{"a", "b"} {
+		stale, _ := filepath.Glob("/run/netns/" + prefix + side + "-*")
+		for _, path := range stale {
+			pid := strings.TrimPrefix(filepath.Base(path), prefix+side+"-")
+			if _, err := os.Stat("/proc/" + pid); errors.Is(err, os.ErrNotExist) {
+				_ = exec.Command("ip", "netns", "del", filepath.Base(path)).Run()
+			}
+		}
+	}
 	a, b = fmt.Sprintf("%sa-%d", prefix, os.Getpid()), fmt.Sprintf("%sb-%d", prefix, os.Getpid())
 	ip := func(args ...string) {
 		t.Helper()
@@ -44,7 +57,6 @@ func VethPair(t *testing.T, prefix string) (a, b string) {
 		}
 	}
 	for _, ns := range []string{a, b} {
-		_ = exec.Command("ip", "netns", "del", ns).Run() // one a dead run left
 		ip("netns", "add", ns)
 		t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns).Run() })
 	}

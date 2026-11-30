@@ -349,7 +349,9 @@ static __always_inline void submit_event_v4(struct __sk_buff *skb, __u32 src_ip,
 }
 
 // Helper: emit an IPv4 protocol-block event. dst_port carries the protocol
-// number (userspace keys on src_port==0 && dst_port<256 to decode it).
+// number (userspace keys on src_port==0 && dst_port<256 to decode it). The
+// denied-ICMP branch of handle_ipv4 writes the same shape itself, with its
+// detail (submit_event_v4_icmp): keep the two alike.
 static __always_inline void submit_protocol_block_v4(struct __sk_buff *skb, __u32 src_ip, __u32 dst_ip, __u8 ip_proto, __u8 flags) {
     submit_event_v4(skb, src_ip, dst_ip, 0, ip_proto, ip_proto, 0, flags);
 }
@@ -546,6 +548,7 @@ static __always_inline int handle_ipv4(struct __sk_buff *skb, __u32 l3_offset) {
             __builtin_memset(&d, 0, sizeof(d));
             __u8 detail = is_non_first_fragment ? 0 : read_icmp_detail(skb, l3_offset + ip_hlen, &d);
             detail |= icmp_raw_sock(skb);
+            // The protocol-block shape of submit_protocol_block_v4, with the detail.
             submit_event_v4_icmp(skb, src_ip, dst_ip, 0, ip_proto, ip_proto, 0, tier | detail, &d);
         } else if (is_tcp_midstream) {
             // Mid-stream TCP drop: an established connection killed because

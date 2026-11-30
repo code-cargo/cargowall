@@ -274,28 +274,41 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 
 	// The base-audit → resolve → late-allow sequence is shared with the
 	// cgroup hook's ReportVerdict (prepareOutcome in outcome.go), here in its
-	// two steps with enrichment and the ICMP decision between them. TC
-	// events are never degraded: this reader already owns the full
-	// preparation cost by design.
+	// two steps so that enrichment can sit between them for an ICMP answer
+	// candidate. TC events are never degraded: this reader already owns the
+	// full preparation cost by design.
 	denial := event.Allowed == 0
 	out := baseOutcome(denial, audit, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
 		event.Pid, event.StepOrdinal)
 	out.Audit.jobJudged = socketless
-	if enricher != nil && socketless {
-		enricher.Enrich(&out.Audit, event)
+	enrich := func() {
+		if enricher != nil && socketless {
+			enricher.Enrich(&out.Audit, event)
+		}
 	}
-	// Enrichment may still name an owner: the origin record of a host flow
-	// whose map_sock_pid entry was evicted.
-	if answer && !hasOwner(&out.Audit) {
-		icmpAnswers.report(srcIP, dstIP, func() string {
-			if name := configMgr.LookupHostnameByIP(dstIP); name != "" {
-				return name
-			}
-			return dstIP
-		}, icmp, logger)
-		return
+	var lateAllowed bool
+	var matchedRule string
+	if answer {
+		// Enriched first: it may still name an owner, from the origin
+		// record of a host flow whose map_sock_pid entry was evicted, an
+		// older record. Named only if it does.
+		enrich()
+		if !hasOwner(&out.Audit) {
+			icmpAnswers.report(srcIP, dstIP, func() string {
+				if name := configMgr.LookupHostnameByIP(dstIP); name != "" {
+					return name
+				}
+				return dstIP
+			}, icmp, logger)
+			return
+		}
+		lateAllowed, matchedRule = resolveOutcome(&out, configMgr, fw, l7, denial, event.IpProto, event.StepOrdinal, logger)
+	} else {
+		// Named, then enriched, as on main: the naming gives the origin
+		// reader time to insert the record of a container's first packet.
+		lateAllowed, matchedRule = resolveOutcome(&out, configMgr, fw, l7, denial, event.IpProto, event.StepOrdinal, logger)
+		enrich()
 	}
-	lateAllowed, matchedRule := resolveOutcome(&out, configMgr, fw, l7, denial, event.IpProto, event.StepOrdinal, logger)
 
 	switch {
 	case event.Allowed == 1:

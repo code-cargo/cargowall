@@ -56,8 +56,8 @@ type ICMPKind uint8
 
 const (
 	ICMPOther   ICMPKind = iota // neither: router advertisement, an unassigned type
-	ICMPRequest                 // echo, router solicitation, timestamp, information, address mask, extended echo requests
-	ICMPReply                   // the replies to those
+	ICMPRequest                 // 8, 10, 13, 15, 17, 42: echo, router solicitation, timestamp, information, address mask, extended echo requests
+	ICMPReply                   // 0, 14, 16, 18, 43: the replies to those (router solicitation's answer, 9, is other)
 	ICMPError                   // answers a packet it quotes: unreachable, source quench, redirect, time exceeded, parameter problem
 )
 

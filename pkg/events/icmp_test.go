@@ -421,7 +421,9 @@ func TestICMPAnswersZeroValue(t *testing.T) {
 // enrichment ran.
 type orderEnricher struct{ namedAtEnrich *bool }
 
-func (e orderEnricher) Enrich(a *AuditEvent, _ *BpfBlockedEvent) { *e.namedAtEnrich = a.DstHostname != "" }
+func (e orderEnricher) Enrich(a *AuditEvent, _ *BpfBlockedEvent) {
+	*e.namedAtEnrich = a.DstHostname != ""
+}
 
 // Every event but an ICMP answer candidate is named, then enriched, as on
 // main: the naming gives the origin reader time to insert a fresh record.

@@ -87,7 +87,8 @@ func hasOwner(a *AuditEvent) bool {
 // SYN-ACK answers to inbound traffic are, but not reported as the job's
 // denial. It is when all of these hold:
 //
-//   - the event says what it was (d), and its type is a reply or an error;
+//   - the event says what it was (d), and its type is a reply (0, 14, 16,
+//     18, 43) or an error (3, 4, 5, 11, 12);
 //   - its socket has the kernel's ICMP socket's shape (an AF_INET raw ICMP
 //     socket, BpfEventFlagICMPRawSock), a fact read from the packet in the
 //     kernel: a forwarded packet has no socket at TC, and a frame written
@@ -102,8 +103,9 @@ func hasOwner(a *AuditEvent) bool {
 //     owner's "still dropped, not reported as a denial", and reaches no
 //     packet that was not dropped.
 //
-// Anything else is a protocol block as before: a request, an unreadable
-// type, any packet without the flag, an owned one. Limits:
+// Anything else is a protocol block as before: a request (8, 10, 13, 15,
+// 17, 42) or another type, an unreadable type, any packet without the
+// flag, an owned one. Limits:
 //
 //   - Reported as blocks: a container's own kernel's answers, which reach
 //     this host's TC forwarded, with no socket; and a non-first fragment of

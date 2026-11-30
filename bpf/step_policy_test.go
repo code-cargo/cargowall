@@ -27,7 +27,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/code-cargo/cargowall/internal/testenv"
 	"github.com/code-cargo/cargowall/pkg/tc"
 )
 
@@ -152,7 +152,7 @@ func TestStepPolicyVerdicts(t *testing.T) {
 	t.Cleanup(func() { cgRecords.Close() })
 
 	// From here this goroutine's thread is the namespace's, for good.
-	enterStepNetns(t, ns)
+	testenv.EnterNetns(t, ns)
 	tcLink, err := tc.AttachEgress("d0", tcObjs.CwTcEgress, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(func() { tcLink.Close() })
@@ -282,7 +282,7 @@ func TestStepTierChangeReEmits(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { cgRecords.Close() })
 
-	enterStepNetns(t, ns)
+	testenv.EnterNetns(t, ns)
 	tcLink, err := tc.AttachEgress("d0", tcObjs.CwTcEgress, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(func() { tcLink.Close() })
@@ -331,7 +331,7 @@ func TestStepTierChangeReEmitsMidstream(t *testing.T) {
 	t.Cleanup(func() { tcEvents.Close() })
 
 	ns := newStepNetns(t)
-	enterStepNetns(t, ns)
+	testenv.EnterNetns(t, ns)
 	tcLink, err := tc.AttachEgress("lo", tcObjs.CwTcEgress, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(func() { tcLink.Close() })
@@ -473,19 +473,6 @@ func newStepNetns(t *testing.T) string {
 	ip("-n", name, "addr", "add", "fd99::1/64", "dev", "d0", "nodad")
 	ip("-n", name, "link", "set", "d0", "up")
 	return name
-}
-
-// enterStepNetns moves the test's goroutine into the namespace, on a thread
-// locked to it for good: the thread exits with the test rather than carry
-// the namespace back into the scheduler's pool. Subtests would run on other
-// goroutines, outside it, so the caller checks its cases inline.
-func enterStepNetns(t *testing.T, name string) {
-	t.Helper()
-	f, err := os.Open("/run/netns/" + name)
-	require.NoError(t, err)
-	defer f.Close()
-	runtime.LockOSThread()
-	require.NoError(t, unix.Setns(int(f.Fd()), unix.CLONE_NEWNET))
 }
 
 // connectTagged opens a non-blocking TCP socket, tags its cookie with

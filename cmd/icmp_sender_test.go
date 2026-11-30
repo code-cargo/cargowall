@@ -43,8 +43,8 @@ func TestAttachICMPSenders_Refused(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	var tc bpf.TcBpfObjects
-	detach := attachICMPSenders(&tc, podenv.Shape{}, logger)
-	detach()
+	senders := attachICMPSenders(&tc, podenv.Shape{}, logger)
+	senders.Close()
 
 	out := buf.String()
 	assert.Equal(t, 1, strings.Count(out, "\n"), out)

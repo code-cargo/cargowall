@@ -37,17 +37,51 @@ func icmpLogAttrs(d *ICMPDetail) []any {
 	return attrs
 }
 
-// icmpOwnersComplete is whether every raw ICMP socket a process of this
-// network namespace makes has its owner recorded: the ping and raw socket
-// hook is attached, at a point that sees every socket that can send through
-// this TC hook. cmd sets it (SetICMPOwnersComplete).
-var icmpOwnersComplete atomic.Bool
+// ICMPAnswers is how the ring-buffer reader treats the kernel's ICMP
+// answers to inbound traffic: whether it may tell them from a process's
+// (SetOwnersComplete), and the log of those it drops. Nil treats every
+// denied ICMP packet as a protocol block.
+type ICMPAnswers struct {
+	ownersComplete atomic.Bool
+	log            *inboundICMPLog
+}
 
-// SetICMPOwnersComplete says whether every raw ICMP socket that can send
+// NewICMPAnswers is an ICMPAnswers that demotes nothing until
+// SetOwnersComplete.
+func NewICMPAnswers() *ICMPAnswers {
+	return &ICMPAnswers{log: newInboundICMPLog(inboundICMPAnswerDestinations)}
+}
+
+// SetOwnersComplete says whether every raw ICMP socket that can send
 // through this TC hook has its owner recorded. Without it every denied ICMP
 // packet is reported, as a protocol block: nothing can tell a process's raw
 // ICMP socket from the kernel's.
-func SetICMPOwnersComplete(on bool) { icmpOwnersComplete.Store(on) }
+func (a *ICMPAnswers) SetOwnersComplete(on bool) { a.ownersComplete.Store(on) }
+
+// Dropped is how many of the kernel's ICMP answers to inbound traffic were
+// dropped without a denial.
+func (a *ICMPAnswers) Dropped() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.log.total.Load()
+}
+
+// kernelAnswer is kernelICMPAnswer with a's switch; false for nil.
+func (a *ICMPAnswers) kernelAnswer(d *ICMPDetail, flags uint8, socketless, enforced bool) bool {
+	return a != nil && kernelICMPAnswer(d, flags, socketless, a.ownersComplete.Load(), enforced)
+}
+
+// report logs one dropped answer; see inboundICMPLog.report.
+func (a *ICMPAnswers) report(src, dst string, display func() string, d *ICMPDetail, logger *slog.Logger) {
+	a.log.report(src, dst, display, d, logger)
+}
+
+// hasOwner reports whether anything on a prepared, enriched record ties its
+// socket to a process: a pid, a process name, a step tag, or a container.
+func hasOwner(a *AuditEvent) bool {
+	return a.PID != 0 || a.Process != "" || a.StepOrdinal != 0 || a.ContainerID != "" || a.ContainerOrigin
+}
 
 // kernelICMPAnswer reports whether a denied ICMP packet is the kernel
 // answering a packet that arrived, which is still dropped, as TCP's RST and
@@ -61,7 +95,9 @@ func SetICMPOwnersComplete(on bool) { icmpOwnersComplete.Store(on) }
 //     on an AF_PACKET socket has another family;
 //   - that socket has no owner recorded (no pid, no step tag), where every
 //     raw ICMP socket a process could send it on would have one
-//     (ownersComplete);
+//     (ownersComplete); and, checked after container enrichment, which can
+//     restore an evicted owner from the flow's origin record, still none
+//     (hasOwner);
 //   - the datapath dropped it (enforced). Under an auditing policy it
 //     passed, and stays a would-block with its detail: the decision is the
 //     owner's "still dropped, not reported as a denial", and reaches no
@@ -93,9 +129,6 @@ func kernelICMPAnswer(d *ICMPDetail, flags uint8, socketless, ownersComplete, en
 // answers' log names at Info; past that, Debug only.
 const inboundICMPAnswerDestinations = 12
 
-// inboundICMPAnswers logs the dropped answers to inbound traffic.
-var inboundICMPAnswers = newInboundICMPLog(inboundICMPAnswerDestinations)
-
 // inboundICMPLog logs the first answer to each of up to max destinations
 // at Info, says once at Info when the rest go to Debug, and counts them all.
 type inboundICMPLog struct {
@@ -109,10 +142,6 @@ type inboundICMPLog struct {
 func newInboundICMPLog(maxDestinations int) *inboundICMPLog {
 	return &inboundICMPLog{seen: make(map[string]struct{}), max: maxDestinations}
 }
-
-// InboundICMPAnswersDropped is how many of the kernel's ICMP answers to
-// inbound traffic were dropped without a denial this run.
-func InboundICMPAnswersDropped() uint64 { return inboundICMPAnswers.total.Load() }
 
 // report logs one dropped answer from src to dst, whose display name
 // display resolves only for a line that is written.

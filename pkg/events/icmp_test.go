@@ -161,18 +161,28 @@ type icmpRun struct {
 	log      string
 	audits   []AuditEvent
 	notified []mockSMCall
+	answers  *ICMPAnswers
 }
 
 // processICMP runs events through processEvent under a deny-all policy, in
-// enforce or audit mode, with a fresh log of dropped answers, and the ping
-// and raw socket hook attached or not.
+// enforce or audit mode, with a fresh ICMPAnswers whose owners are complete
+// (the hook attached where it sees every socket) or not.
 func processICMP(t *testing.T, audit, hook bool, evs ...BpfBlockedEvent) icmpRun {
 	t.Helper()
-	SetICMPOwnersComplete(hook)
-	t.Cleanup(func() { SetICMPOwnersComplete(false) })
-	saved := inboundICMPAnswers
-	inboundICMPAnswers = newInboundICMPLog(inboundICMPAnswerDestinations)
-	t.Cleanup(func() { inboundICMPAnswers = saved })
+	return processICMPEnriched(t, audit, hook, nil, evs...)
+}
+
+// ownerEnricher stands in for container enrichment that restores a host
+// flow's evicted owner from its origin record.
+type ownerEnricher struct{ pid uint32 }
+
+func (e ownerEnricher) Enrich(a *AuditEvent, _ *BpfBlockedEvent) { a.PID = e.pid }
+
+// processICMPEnriched is processICMP with container enrichment.
+func processICMPEnriched(t *testing.T, audit, hook bool, enricher ContainerEnricher, evs ...BpfBlockedEvent) icmpRun {
+	t.Helper()
+	answers := NewICMPAnswers()
+	answers.SetOwnersComplete(hook)
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	auditLogger, err := NewAuditLogger(auditPath, audit)
@@ -186,9 +196,9 @@ func processICMP(t *testing.T, audit, hook bool, evs ...BpfBlockedEvent) icmpRun
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	for _, ev := range evs {
 		reverseDNS.reset()
-		processEvent(makeBpfEvent(ev), cm, NewNotificationTracker(sm, logger), auditLogger, nil, nil, logger, nil)
+		processEvent(makeBpfEvent(ev), cm, NewNotificationTracker(sm, logger), auditLogger, nil, nil, logger, enricher, answers)
 	}
-	return icmpRun{log: buf.String(), audits: readAuditEvents(t, auditPath), notified: sm.calls}
+	return icmpRun{log: buf.String(), audits: readAuditEvents(t, auditPath), notified: sm.calls, answers: answers}
 }
 
 // The ops log line and the audit record carry the detail when the event
@@ -299,7 +309,7 @@ func TestProcessEvent_InboundICMPAnswerLoggedOnce(t *testing.T) {
 	assert.Equal(t, 2, strings.Count(r.log, `level=INFO msg="ICMP reply to inbound traffic dropped"`))
 	assert.Equal(t, 3, strings.Count(r.log, `level=DEBUG msg="ICMP reply to inbound traffic dropped"`))
 	assert.Empty(t, r.audits)
-	assert.Equal(t, uint64(5), InboundICMPAnswersDropped())
+	assert.Equal(t, uint64(5), r.answers.Dropped())
 }
 
 // Past a dozen destinations, one Info line says the rest go to Debug, and
@@ -358,4 +368,26 @@ func TestProcessEvent_InboundICMPAnswerCostsNoLookup(t *testing.T) {
 	request.DstIp = ipv4ToUint32("198.51.100.9")
 	processICMP(t, false, true, request)
 	assert.Len(t, res.callTimes(), 1, "a denial is still looked up")
+}
+
+// Enrichment comes before the decision: it can restore the owner of a host
+// flow whose map_sock_pid entry was evicted, from the flow's origin record,
+// and then the answer is a protocol block naming it, named as a denial is.
+func TestProcessEvent_InboundICMPAnswerEnrichedOwner(t *testing.T) {
+	_, res := useScriptedReverseDNS(t, scriptedAnswer{names: []string{"host.example."}})
+	r := processICMPEnriched(t, false, true, ownerEnricher{pid: 4242}, kernelAnswer(allQuoted, portUnreachable))
+	require.Len(t, r.audits, 1)
+	assert.Equal(t, EventProtocolBlocked, r.audits[0].EventType)
+	assert.Equal(t, uint32(4242), r.audits[0].PID)
+	assert.Len(t, res.callTimes(), 1, "its destination looked up, as a denial's is")
+	assert.NotContains(t, r.log, "inbound traffic")
+
+	r = processICMPEnriched(t, false, true, ownerEnricher{}, kernelAnswer(allQuoted, portUnreachable))
+	assert.Empty(t, r.audits, "enrichment found no owner")
+}
+
+// A nil ICMPAnswers demotes nothing.
+func TestProcessEvent_NilICMPAnswers(t *testing.T) {
+	assert.False(t, (*ICMPAnswers)(nil).kernelAnswer(&ICMPDetail{Type: 3}, BpfEventFlagICMPRawSock, true, true))
+	assert.Zero(t, (*ICMPAnswers)(nil).Dropped())
 }

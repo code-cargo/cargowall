@@ -46,6 +46,25 @@ var loadSockObjects = func(tc *bpf.TcBpfObjects, logger *slog.Logger, objs *bpf.
 	}, objs, true)
 }
 
+// icmpSenders is the ping and raw socket hook, attached or not, and the
+// ICMPAnswers the ring-buffer reader is given (ProcessBlockedEvents), whose
+// switch it sets.
+type icmpSenders struct {
+	answers *events.ICMPAnswers
+	detach  func()
+	logger  *slog.Logger
+}
+
+// Close detaches the hook, if attached, and logs how many of the kernel's
+// answers to inbound traffic were dropped without a denial.
+func (s *icmpSenders) Close() {
+	s.answers.SetOwnersComplete(false)
+	s.detach()
+	if n := s.answers.Dropped(); n > 0 {
+		s.logger.Info("ICMP replies to inbound traffic dropped, not reported as denials", "total", n)
+	}
+}
+
 // attachICMPSenders records the owner of each ping and raw socket created
 // from here on, beside the connect and sendmsg hooks, so a denied ICMP
 // packet's event names its process. It is optional: where the kernel won't
@@ -55,17 +74,17 @@ var loadSockObjects = func(tc *bpf.TcBpfObjects, logger *slog.Logger, objs *bpf.
 // send through this TC hook (shape.RootSeesEverySocket) can a process's raw
 // ICMP socket be told from the kernel's own, so only there is the kernel's
 // answer to inbound traffic dropped without a denial
-// (events.SetICMPOwnersComplete); elsewhere owners are still recorded, and
-// every denied ICMP packet is reported, as before. A socket opened before it
-// attached stays unrecorded. The returned func detaches it and logs how many
-// such answers were dropped.
-func attachICMPSenders(tc *bpf.TcBpfObjects, shape podenv.Shape, logger *slog.Logger) (detach func()) {
+// (events.ICMPAnswers.SetOwnersComplete); elsewhere owners are still
+// recorded, and every denied ICMP packet is reported, as before. A socket
+// opened before it attached stays unrecorded.
+func attachICMPSenders(tc *bpf.TcBpfObjects, shape podenv.Shape, logger *slog.Logger) *icmpSenders {
+	s := &icmpSenders{answers: events.NewICMPAnswers(), detach: func() {}, logger: logger}
 	const off = "ICMP senders will not be named: ping and raw socket owners are not recorded, " +
 		"so every denied ICMP packet is reported as a block, the kernel's answers to inbound traffic included"
 	var objs bpf.SockBpfObjects
 	if err := loadSockObjects(tc, logger, &objs); err != nil {
 		logger.Info(off, "reason", cargowallEbpf.RejectionReason(err))
-		return func() {}
+		return s
 	}
 	l, err := link.AttachCgroup(link.CgroupOptions{
 		Path:    podenv.CgroupRoot,
@@ -75,21 +94,18 @@ func attachICMPSenders(tc *bpf.TcBpfObjects, shape podenv.Shape, logger *slog.Lo
 	if err != nil {
 		_ = objs.Close()
 		logger.Info(off, "reason", err)
-		return func() {}
+		return s
+	}
+	s.detach = func() {
+		_ = l.Close()
+		_ = objs.Close()
 	}
 	if why := shape.RootSeesEverySocket(); why != nil {
 		logger.Info("ICMP senders are named, but every denied ICMP packet is reported as a block, the kernel's "+
 			"answers to inbound traffic included: the hook may not see every socket that sends through this interface",
 			"reason", why)
 	} else {
-		events.SetICMPOwnersComplete(true)
+		s.answers.SetOwnersComplete(true)
 	}
-	return func() {
-		events.SetICMPOwnersComplete(false)
-		_ = l.Close()
-		_ = objs.Close()
-		if n := events.InboundICMPAnswersDropped(); n > 0 {
-			logger.Info("ICMP replies to inbound traffic dropped, not reported as denials", "total", n)
-		}
-	}
+	return s
 }

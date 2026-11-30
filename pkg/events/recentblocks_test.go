@@ -431,7 +431,7 @@ func TestRecentBlocks_SocketlessAtTCLeftToTheJob(t *testing.T) {
 	require.NoError(t, cm.LoadConfigFromRules(nil, config.ActionDeny))
 	reverseDNS.reset()
 
-	processEvent(makeBpfEvent(orphanEvent()), cm, nil, auditLogger, nil, nil, newTestLogger(), hostFlowEnricher{})
+	processEvent(makeBpfEvent(orphanEvent()), cm, nil, auditLogger, nil, nil, newTestLogger(), hostFlowEnricher{}, nil)
 	all := func(uint32) bool { return true }
 	assert.Empty(t, rb.TakeStep(7, func(RecentBlock) bool { return true }))
 	assert.Empty(t, rb.TakeMatchingFor("93.184.216.34", all, nil, nil, false))

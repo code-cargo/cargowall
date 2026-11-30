@@ -229,7 +229,7 @@ type ContainerEnricher interface {
 // processEvent handles a single blocked/allowed event from the ring buffer.
 func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *NotificationTracker,
 	auditLogger *AuditLogger, fw FirewallUpdater, l7 L7LateRegistrar, logger *slog.Logger,
-	enricher ContainerEnricher,
+	enricher ContainerEnricher, icmpAnswers *ICMPAnswers,
 ) {
 	if len(raw) < int(unsafe.Sizeof(BpfBlockedEvent{})) {
 		return
@@ -257,14 +257,34 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 	// set was attributed normally and must not be second-guessed.
 	socketless := event.Pid == 0 && event.StepOrdinal == 0
 
-	// The kernel's ICMP answer to inbound traffic is not a denial (see
-	// kernelICMPAnswer): decided here, before any preparation, so it costs
-	// no reverse lookup.
+	// What may be the kernel's ICMP answer to inbound traffic, which is not
+	// a denial (ICMPAnswers.kernelAnswer), is prepared without naming its
+	// destination: no DNS-cache or reverse lookup for an event that is
+	// likely discarded. It is named below if enrichment finds it an owner.
 	var icmp *ICMPDetail
-	if event.Allowed == 0 && event.IsProtocolBlock() {
+	answer := false
+	if event.IsProtocolBlock() {
 		icmp = icmpDetailFromEvent(event)
-		if kernelICMPAnswer(icmp, event.Flags, socketless, icmpOwnersComplete.Load(), !configMgr.IsAuditMode()) {
-			inboundICMPAnswers.report(srcIP, dstIP, func() string {
+		answer = icmpAnswers.kernelAnswer(icmp, event.Flags, socketless, !configMgr.IsAuditMode())
+	}
+
+	// The resolve → late-allow → base-audit sequence is shared with the
+	// cgroup hook's ReportVerdict — see prepareOutcome in outcome.go. TC
+	// events are otherwise never degraded: this reader already owns the full
+	// preparation cost by design.
+	out, lateAllowed, matchedRule := prepareOutcome(configMgr, fw, l7, logger,
+		event.Allowed == 0, answer, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
+		event.Pid, event.StepOrdinal)
+
+	out.Audit.jobJudged = socketless
+	if enricher != nil && socketless {
+		enricher.Enrich(&out.Audit, event)
+	}
+	if answer {
+		// Enrichment may still name an owner: the origin record of a host
+		// flow whose map_sock_pid entry was evicted.
+		if !hasOwner(&out.Audit) {
+			icmpAnswers.report(srcIP, dstIP, func() string {
 				if name := configMgr.LookupHostnameByIP(dstIP); name != "" {
 					return name
 				}
@@ -272,19 +292,7 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 			}, icmp, logger)
 			return
 		}
-	}
-
-	// The resolve → late-allow → base-audit sequence is shared with the
-	// cgroup hook's ReportVerdict — see prepareOutcome in outcome.go. TC
-	// events are never degraded: this reader already owns the full
-	// preparation cost by design.
-	out, lateAllowed, matchedRule := prepareOutcome(configMgr, fw, l7, logger,
-		event.Allowed == 0, false, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
-		event.Pid, event.StepOrdinal)
-
-	out.Audit.jobJudged = socketless
-	if enricher != nil && socketless {
-		enricher.Enrich(&out.Audit, event)
+		nameOutcome(&out, configMgr, logger)
 	}
 
 	switch {
@@ -346,7 +354,7 @@ func logConnEvent(logger *slog.Logger, msg string, audit *AuditEvent, attrs ...a
 
 // ProcessBlockedEvents processes blocked connection events. enricher is
 // optional (nil-safe) container attribution — see ContainerEnricher.
-func ProcessBlockedEvents(rd *ringbuf.Reader, configMgr *config.Manager, notificationTracker *NotificationTracker, auditLogger *AuditLogger, fw FirewallUpdater, l7 L7LateRegistrar, logger *slog.Logger, enricher ContainerEnricher) {
+func ProcessBlockedEvents(rd *ringbuf.Reader, configMgr *config.Manager, notificationTracker *NotificationTracker, auditLogger *AuditLogger, fw FirewallUpdater, l7 L7LateRegistrar, logger *slog.Logger, enricher ContainerEnricher, icmpAnswers *ICMPAnswers) {
 	for {
 		record, err := rd.Read()
 		if err != nil {
@@ -357,6 +365,6 @@ func ProcessBlockedEvents(rd *ringbuf.Reader, configMgr *config.Manager, notific
 			continue
 		}
 
-		processEvent(record.RawSample, configMgr, notificationTracker, auditLogger, fw, l7, logger, enricher)
+		processEvent(record.RawSample, configMgr, notificationTracker, auditLogger, fw, l7, logger, enricher, icmpAnswers)
 	}
 }

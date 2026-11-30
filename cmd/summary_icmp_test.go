@@ -47,9 +47,11 @@ func TestSummary_EventDestination_ICMPDetail(t *testing.T) {
 	c := &SummaryCmd{}
 	ts := time.Now()
 	row := icmpBlock(ts, portUnreachableFrom(41641))
-	row.ICMPMessages = []string{"echo-request", "port-unreachable answering UDP"}
-	assert.Equal(t, "34.254.26.219 (ICMP: echo-request, port-unreachable answering UDP)", c.eventDestination(row))
+	assert.Equal(t, "34.254.26.219 (ICMP: echo-request, port-unreachable answering UDP)",
+		c.eventDestination(row, "echo-request", "port-unreachable answering UDP"))
 	assert.Equal(t, "34.254.26.219 (ICMP)", c.eventDestination(icmpBlock(ts, nil)))
+	// Bounded: the first few, then a count.
+	assert.Equal(t, "34.254.26.219 (ICMP: a, b, c, +2 more)", c.eventDestination(row, "a", "b", "c", "d", "e"))
 }
 
 // One row per host and protocol, as before the detail: repeats fold
@@ -65,7 +67,7 @@ func TestSummary_DeduplicateICMPMessages(t *testing.T) {
 	}}}
 	deduplicateStepEvents(steps)
 	require.Len(t, steps[0].Events, 1)
-	assert.Equal(t, []string{"echo-request", "port-unreachable answering UDP"}, steps[0].Events[0].ICMPMessages)
+	assert.Equal(t, []string{"echo-request", "port-unreachable answering UDP"}, steps[0].icmp[rowKey(steps[0].Events[0])])
 }
 
 // Through the whole summary from an audit log: one row, its messages

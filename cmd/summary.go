@@ -80,6 +80,19 @@ type GitHubStep struct {
 type StepEvents struct {
 	Step   GitHubStep
 	Events []events.AuditEvent
+	// icmp holds, for each row deduplicateStepEvents folded ICMP events
+	// into (by the row's own key, rowKey), the ICMP messages they were
+	// (ICMPDetail.Summary), for the row's label. Keyed by the row, not its
+	// index, so a later filter or sort of Events cannot misattach them.
+	icmp map[dedupKey][]string
+}
+
+// rowKey is a summary row's identity in a step: one per process, reported
+// destination, port, protocol and event type.
+func rowKey(event events.AuditEvent) dedupKey {
+	// ReportedDestName so distinct presented SNIs denied on one shared
+	// edge IP stay distinct rows instead of collapsing into one.
+	return dedupKey{process: event.Process, dest: event.ReportedDestName(), port: event.DstPort, protocol: event.Protocol, eventType: event.EventType}
 }
 
 func (c *SummaryCmd) Run() error {
@@ -458,27 +471,26 @@ func deduplicateStepEvents(stepEvents []StepEvents) {
 	for i := range stepEvents {
 		seen := make(map[dedupKey]int) // key -> index into deduped
 		var deduped []events.AuditEvent
+		var icmp map[dedupKey][]string
 		for _, event := range stepEvents[i].Events {
-			// ReportedDestName so distinct presented SNIs denied on one shared
-			// edge IP stay distinct rows instead of collapsing into one.
-			key := dedupKey{process: event.Process, dest: event.ReportedDestName(), port: event.DstPort, protocol: event.Protocol, eventType: event.EventType}
-			idx, exists := seen[key]
-			if exists {
+			key := rowKey(event)
+			if idx, exists := seen[key]; exists {
 				backfillDistinguishingFields(&deduped[idx], &event)
 			} else {
-				idx = len(deduped)
-				seen[key] = idx
-				event.ICMPMessages = nil
+				seen[key] = len(deduped)
 				deduped = append(deduped, event)
 			}
 			// One row per host and protocol; its label lists the ICMP
 			// messages its events were.
-			row := &deduped[idx]
-			if m := event.ICMP.Summary(); m != "" && !slices.Contains(row.ICMPMessages, m) {
-				row.ICMPMessages = append(row.ICMPMessages, m)
+			if m := event.ICMP.Summary(); m != "" && !slices.Contains(icmp[key], m) {
+				if icmp == nil {
+					icmp = make(map[dedupKey][]string)
+				}
+				icmp[key] = append(icmp[key], m)
 			}
 		}
 		stepEvents[i].Events = deduped
+		stepEvents[i].icmp = icmp
 	}
 }
 

@@ -205,7 +205,6 @@ type AuditEvent struct {
 	StepID          string          `json:"step_id,omitempty"`           // step_boundary only: the runner's name for the step (GITHUB_ACTION) — its YAML id:, or a generated one such as __run_2; shared by a composite's inner steps and an action's pre/post steps
 	StepClass       StepClass       `json:"step_class,omitempty"`        // step_boundary only: what the step root is; empty for a root that exited without exec'ing
 	ICMP            *ICMPDetail     `json:"icmp,omitempty"`              // protocol_blocked only: what a denied ICMPv4 packet was, when the kernel read it
-	ICMPMessages    []string        `json:"-"`                           // a summary row only: the ICMP messages (ICMPDetail.Summary) of the events folded into it
 
 	// L7 (TLS SNI / HTTP Host / QUIC) enforcement. All additive/omitempty. On
 	// l7_blocked/l7_would_block: L7Name is the SNI/Host the flow presented (may

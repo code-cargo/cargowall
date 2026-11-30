@@ -65,7 +65,8 @@ func newICMPPipeline(t *testing.T, shape podenv.Shape) *icmpPipeline {
 
 	p := &icmpPipeline{log: &syncBuffer{}, auditPath: filepath.Join(t.TempDir(), "audit.jsonl")}
 	logger := slog.New(slog.NewTextHandler(p.log, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	t.Cleanup(attachICMPSenders(&objs, shape, logger))
+	senders := attachICMPSenders(&objs, shape, logger)
+	t.Cleanup(senders.Close)
 	require.NotContains(t, p.log.String(), "will not be named", "the hook attached")
 
 	auditLogger, err := events.NewAuditLogger(p.auditPath, false)
@@ -78,7 +79,7 @@ func newICMPPipeline(t *testing.T, shape podenv.Shape) *icmpPipeline {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		events.ProcessBlockedEvents(rd, cm, nil, auditLogger, nil, nil, logger, nil)
+		events.ProcessBlockedEvents(rd, cm, nil, auditLogger, nil, nil, logger, nil, senders.answers)
 	}()
 	t.Cleanup(func() { rd.Close(); <-done })
 

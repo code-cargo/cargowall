@@ -460,7 +460,7 @@ func TestProcessEvent_EnricherRunsForOrphanBlockedEvent(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), enr)
+	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), enr, nil)
 
 	assert.Equal(t, 1, enr.calls, "orphan event (pid=0, ordinal=0) must be enriched exactly once")
 
@@ -501,7 +501,7 @@ func TestProcessEvent_LogLineObservesEnrichedIdentity(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 
 	raw := makeBpfEvent(orphanEvent())
-	processEvent(raw, cm, nil, nil, nil, nil, logger, identityEnricher{})
+	processEvent(raw, cm, nil, nil, nil, nil, logger, identityEnricher{}, nil)
 
 	out := logBuf.String()
 	assert.Contains(t, out, "Connection blocked")
@@ -531,7 +531,7 @@ func TestProcessEvent_EnricherRunsForOrphanAllowedEvent(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), enr)
+	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), enr, nil)
 
 	assert.Equal(t, 1, enr.calls)
 
@@ -569,7 +569,7 @@ func TestProcessEvent_EnricherSkippedWhenAttributed(t *testing.T) {
 
 			reverseDNS.reset()
 
-			processEvent(raw, cm, nil, nil, nil, nil, newTestLogger(), enr)
+			processEvent(raw, cm, nil, nil, nil, nil, newTestLogger(), enr, nil)
 
 			assert.Zero(t, enr.calls, "attributed events must not be enriched")
 		})
@@ -585,5 +585,5 @@ func TestProcessEvent_NilEnricherOrphanEventNoPanic(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(makeBpfEvent(orphanEvent()), cm, nil, nil, nil, nil, newTestLogger(), nil)
+	processEvent(makeBpfEvent(orphanEvent()), cm, nil, nil, nil, nil, newTestLogger(), nil, nil)
 }

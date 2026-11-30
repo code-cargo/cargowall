@@ -72,7 +72,7 @@ func TestSockICMPOwner(t *testing.T) {
 	events, err := ringbuf.NewReader(tcObjs.MapEvents)
 	require.NoError(t, err)
 	t.Cleanup(func() { events.Close() })
-	enterStepNetns(t, ns)
+	testenv.EnterNetns(t, ns)
 	// A new network namespace allows ping sockets to no group ("1 0");
 	// open them to root's here. /proc/sys/net is the opening thread's.
 	require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/ping_group_range", []byte("0 0"), 0o644))
@@ -105,7 +105,10 @@ func TestSockICMPOwner(t *testing.T) {
 	require.Equal(t, self, owner(rawCookie), "a raw ICMP socket's owner")
 	_, raw6Cookie, err := socketCookie(t, unix.AF_INET6, unix.SOCK_RAW, unix.IPPROTO_ICMPV6)
 	require.NoError(t, err)
-	require.Equal(t, self, owner(raw6Cookie), "a raw ICMPv6 socket's owner")
+	require.Zero(t, owner(raw6Cookie), "a raw ICMPv6 socket is left out: ICMPv6 makes no event")
+	_, raw6UDPCookie, err := socketCookie(t, unix.AF_INET6, unix.SOCK_RAW, unix.IPPROTO_UDP)
+	require.NoError(t, err)
+	require.Equal(t, self, owner(raw6UDPCookie), "a raw IPv6 socket of another protocol keeps its owner")
 	_, rawUDPCookie, err := socketCookie(t, unix.AF_INET, unix.SOCK_RAW, unix.IPPROTO_UDP)
 	require.NoError(t, err)
 	require.Equal(t, self, owner(rawUDPCookie), "any raw socket's owner")

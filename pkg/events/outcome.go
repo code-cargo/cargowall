@@ -489,6 +489,17 @@ func prepareOutcome(configMgr *config.Manager, fw FirewallUpdater, l7 L7LateRegi
 	return out, lateAllowed, matchedRule
 }
 
+// nameOutcome names the destination of an outcome prepared degraded, as a
+// full preparation of a denial would have: the DNS cache, then a reverse
+// lookup. Late-allow, the other part degraded skips, is TCP and UDP only.
+func nameOutcome(out *Outcome, configMgr *config.Manager, logger *slog.Logger) {
+	hostname, chain := resolveDestination(configMgr, out.Audit.DstIP, true, logger)
+	out.Audit.DstHostname, out.Audit.CNAMEChain = hostname, chain
+	if hostname != "" {
+		out.DisplayHostname = hostname
+	}
+}
+
 // fromContainer reports whether rec's socket is a container's, by the
 // identity its decoration attaches.
 func fromContainer(rec VerdictRecord) bool {

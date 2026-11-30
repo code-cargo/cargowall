@@ -36,7 +36,9 @@
 
 #include "sock_owner.h"
 
-// SOCK_DGRAM, SOCK_RAW and IPPROTO_ICMP come from vmlinux.h.
+// SOCK_DGRAM, SOCK_RAW and IPPROTO_ICMP come from vmlinux.h; these are uapi macros.
+#define CW_AF_INET6 10
+#define CW_IPPROTO_ICMPV6 58
 
 
 SEC("cgroup/sock_create")
@@ -44,10 +46,16 @@ int cw_cg_sock_icmp(struct bpf_sock *ctx)
 {
     // Every TCP and UDP socket on the machine passes here: leave at once.
     __u32 type = ctx->type;
-    // ICMPv6 ping sockets are left out: ICMPv6 always passes and makes no
-    // event, so nothing would read their owners.
-    if (type != SOCK_RAW && (type != SOCK_DGRAM || ctx->protocol != IPPROTO_ICMP))
+    // ICMPv6 sockets, ping or raw, are left out: ICMPv6 always passes and
+    // makes no event, so nothing would read their owners. A raw IPv6 socket
+    // of any other protocol can make a protocol block, and keeps its owner.
+    __u32 protocol = ctx->protocol;
+    if (type == SOCK_RAW) {
+        if (ctx->family == CW_AF_INET6 && protocol == CW_IPPROTO_ICMPV6)
+            return 1;
+    } else if (type != SOCK_DGRAM || protocol != IPPROTO_ICMP) {
         return 1;
+    }
     __u64 cookie = bpf_get_socket_cookie(ctx);
     __u32 pid = sock_owner_pid();
     bpf_map_update_elem(&map_sock_pid, &cookie, &pid, BPF_ANY);

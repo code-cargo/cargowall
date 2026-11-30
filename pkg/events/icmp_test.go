@@ -341,7 +341,7 @@ func TestProcessEvent_InboundICMPAnswerLoggedOnce(t *testing.T) {
 // Past a dozen destinations, one Info line says the rest go to Debug, and
 // they do.
 func TestInboundICMPLogBounded(t *testing.T) {
-	l := newInboundICMPLog(inboundICMPAnswerDestinations)
+	var l inboundICMPLog
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	d := &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable"}
@@ -359,7 +359,7 @@ func TestInboundICMPLogBounded(t *testing.T) {
 // The display name is resolved only for a line that is written: with the
 // logger at Info, never for the repeats and the overflow, which go to Debug.
 func TestInboundICMPLogResolvesOnlyWhenLogging(t *testing.T) {
-	l := newInboundICMPLog(inboundICMPAnswerDestinations)
+	var l inboundICMPLog
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	resolved := 0
 	name := func() string { resolved++; return "x" }

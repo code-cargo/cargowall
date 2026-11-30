@@ -82,12 +82,10 @@ func newICMPPipeline(t *testing.T, shape podenv.Shape, audit bool) *icmpPipeline
 	cm.SetAuditMode(audit)
 	rd, err := ringbuf.NewReader(objs.MapEvents)
 	require.NoError(t, err)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		events.ProcessBlockedEvents(rd, cm, nil, auditLogger, nil, nil, logger, nil, senders.answers)
-	}()
-	t.Cleanup(func() { rd.Close(); <-done })
+	senders.runReader(rd, cm, nil, auditLogger, nil, nil, logger, nil)
+	// Cleanups run last first: the reader is closed, then senders.Close
+	// waits for it to return, as startCargoWall's defers do.
+	t.Cleanup(func() { rd.Close() })
 
 	nsA, nsB := testenv.VethPair(t, "cwcmdicmp")
 	p.remote = testenv.UDPSocketIn(t, nsB, "10.98.0.2", 41641)

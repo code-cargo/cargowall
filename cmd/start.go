@@ -630,7 +630,7 @@ func startCargoWall(cmd *StartCmd, hooks *StartHooks, teardowns *teardownList) e
 	}
 
 	// Start the event reader before the firewall is enforcing so no events are missed.
-	go events.ProcessBlockedEvents(rd, configMgr, notificationTracker, auditLogger, fw, l7Reg, logger, attribution.enricherArg(), icmpHook.answers)
+	icmpHook.runReader(rd, configMgr, notificationTracker, auditLogger, fw, l7Reg, logger, attribution.enricherArg())
 
 	// Route the cgroup hook's verdicts into that same pipeline. Wired here,
 	// once the firewall exists, because late-allow needs it — and before the

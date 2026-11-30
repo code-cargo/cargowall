@@ -21,8 +21,10 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
 
 	"github.com/code-cargo/cargowall/bpf"
+	"github.com/code-cargo/cargowall/pkg/config"
 	cargowallEbpf "github.com/code-cargo/cargowall/pkg/ebpf"
 	"github.com/code-cargo/cargowall/pkg/events"
 	"github.com/code-cargo/cargowall/pkg/podenv"
@@ -50,16 +52,35 @@ var loadSockObjects = func(tc *bpf.TcBpfObjects, logger *slog.Logger, objs *bpf.
 // ICMPAnswers the ring-buffer reader is given (ProcessBlockedEvents), whose
 // switch it sets.
 type icmpSenders struct {
-	answers *events.ICMPAnswers
-	detach  func()
-	logger  *slog.Logger
+	answers    *events.ICMPAnswers
+	detach     func()
+	logger     *slog.Logger
+	readerDone chan struct{} // closed when the reader runReader started returns
 }
 
-// Close detaches the hook, if attached, and logs how many of the kernel's
-// answers to inbound traffic went unreported as denials, dropped or, under
-// an auditing policy, passed.
+// runReader runs the ring-buffer reader, events.ProcessBlockedEvents given
+// these and s.answers, on a goroutine of its own, for Close to wait on: it
+// returns once rd is closed.
+func (s *icmpSenders) runReader(rd *ringbuf.Reader, configMgr *config.Manager, notificationTracker *events.NotificationTracker,
+	auditLogger *events.AuditLogger, fw events.FirewallUpdater, l7 events.L7LateRegistrar, logger *slog.Logger,
+	enricher events.ContainerEnricher,
+) {
+	s.readerDone = make(chan struct{})
+	go func() {
+		defer close(s.readerDone)
+		events.ProcessBlockedEvents(rd, configMgr, notificationTracker, auditLogger, fw, l7, logger, enricher, s.answers)
+	}()
+}
+
+// Close waits for the reader runReader started, which its ring buffer's
+// Close (deferred after this, so run before it) ends, so that no event is
+// still being decided; then detaches the hook, if attached, and logs how
+// many of the kernel's answers to inbound traffic went unreported as
+// denials, dropped or, under an auditing policy, passed.
 func (s *icmpSenders) Close() {
-	s.answers.SetOwnersComplete(false)
+	if s.readerDone != nil {
+		<-s.readerDone
+	}
 	s.detach()
 	if dropped, passed := s.answers.Unreported(); dropped+passed > 0 {
 		s.logger.Info("ICMP replies to inbound traffic not reported as denials",

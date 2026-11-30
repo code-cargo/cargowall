@@ -347,6 +347,7 @@ func emitOutcome(o Outcome, notificationTracker *NotificationTracker,
 		audit.DstPort = 0 // the wire field carried a protocol number, not a port
 		msg = deniedMsg("Protocol", o.Enforced, false)
 		attrs = append(attrs, "protocol", audit.Protocol, "protocol_num", o.ProtocolNum)
+		attrs = append(attrs, icmpLogAttrs(audit.ICMP)...)
 
 	case OutcomeWouldBlock:
 		// Explicit flags: LogEvent skips normalization for this type, so no

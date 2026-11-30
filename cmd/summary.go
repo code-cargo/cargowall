@@ -434,6 +434,7 @@ type dedupKey struct {
 	dest      string
 	port      uint16
 	protocol  string
+	icmp      string // a protocol block's ICMP message (ICMPDetail.Summary): one row per message, not per packet
 	eventType events.AuditEventType
 }
 
@@ -460,7 +461,10 @@ func deduplicateStepEvents(stepEvents []StepEvents) {
 		for _, event := range stepEvents[i].Events {
 			// ReportedDestName so distinct presented SNIs denied on one shared
 			// edge IP stay distinct rows instead of collapsing into one.
-			key := dedupKey{process: event.Process, dest: event.ReportedDestName(), port: event.DstPort, protocol: event.Protocol, eventType: event.EventType}
+			key := dedupKey{
+				process: event.Process, dest: event.ReportedDestName(), port: event.DstPort, protocol: event.Protocol,
+				icmp: event.ICMP.Summary(), eventType: event.EventType,
+			}
 			if idx, exists := seen[key]; exists {
 				backfillDistinguishingFields(&deduped[idx], &event)
 				continue

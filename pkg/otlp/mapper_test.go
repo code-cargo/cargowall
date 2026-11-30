@@ -99,7 +99,7 @@ func TestLogRecordFromEvent_AllowedOmitsEmptyFields(t *testing.T) {
 	for _, absent := range []string{
 		"source.address", "server.address", "process.executable.name",
 		"process.pid", "cargowall.matched_rule", "cargowall.auto_allowed_type",
-		"cargowall.cname_chain", "cargowall.mid_stream",
+		"cargowall.cname_chain", "cargowall.mid_stream", "cargowall.icmp.type", "cargowall.icmp.triggered_by",
 	} {
 		assert.NotContains(t, attrs, absent)
 	}
@@ -164,6 +164,26 @@ func TestLogRecordFromEvent_ProtocolBlocked(t *testing.T) {
 	// ICMP is not an OTel network.transport value; only cargowall.protocol carries it.
 	assert.NotContains(t, attrs, "network.transport")
 	assert.Equal(t, "ICMP", attrs["cargowall.protocol"].GetStringValue())
+}
+
+// An ICMP block with its detail carries the type, code and name, and for an
+// error the packet it answers.
+func TestLogRecordFromEvent_ProtocolBlockedICMPDetail(t *testing.T) {
+	rec := logRecordFromEvent(events.AuditEvent{
+		Timestamp: time.Now(),
+		EventType: events.EventProtocolBlocked,
+		DstIP:     "34.254.26.219",
+		Protocol:  "ICMP",
+		Blocked:   true,
+		ICMP: &events.ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable", TriggeredBy: &events.ICMPQuotedPacket{
+			Protocol: "UDP", SrcIP: "34.254.26.219", DstIP: "10.1.0.118", SrcPort: 41641, DstPort: 5353,
+		}},
+	})
+	attrs := attrMap(t, rec.Attributes)
+	assert.Equal(t, int64(3), attrs["cargowall.icmp.type"].GetIntValue())
+	assert.Equal(t, int64(3), attrs["cargowall.icmp.code"].GetIntValue())
+	assert.Equal(t, "port-unreachable", attrs["cargowall.icmp.name"].GetStringValue())
+	assert.Equal(t, "UDP 34.254.26.219:41641 -> 10.1.0.118:5353", attrs["cargowall.icmp.triggered_by"].GetStringValue())
 }
 
 func TestLogRecordFromEvent_DNSBlocked(t *testing.T) {

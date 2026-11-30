@@ -301,8 +301,13 @@ func (c *SummaryCmd) generateSummary(d summaryData) {
 }
 
 func (c *SummaryCmd) eventDestination(event events.AuditEvent) string {
-	// Protocol blocks (ICMP, GRE, etc.) show as "hostname (PROTOCOL)" or "IP (PROTOCOL)"
+	// Protocol blocks (ICMP, GRE, etc.) show as "hostname (PROTOCOL)" or "IP (PROTOCOL)",
+	// an ICMP one with its message when the kernel read it:
+	// "IP (ICMP port-unreachable, answering UDP)".
 	if event.EventType == events.EventProtocolBlocked {
+		if icmp := event.ICMP.Summary(); icmp != "" {
+			return fmt.Sprintf("%s (%s %s)", event.ReportedDestName(), event.Protocol, icmp)
+		}
 		return fmt.Sprintf("%s (%s)", event.ReportedDestName(), event.Protocol)
 	}
 	// ReportedDestName: an L7 denial renders under the SNI/Host the flow

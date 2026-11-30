@@ -23,6 +23,9 @@
 // and its backstop can never diverge. See bpf/verdict.h.
 #include "verdict.h"
 
+// map_sock_pid, map_task_nspid and sock_owner_pid, shared with sockbpf.c.
+#include "sock_owner.h"
+
 // TC action return codes
 #define TC_ACT_UNSPEC (-1)
 #define TC_ACT_OK 0
@@ -69,6 +72,18 @@
 // Event flags (blocked_event.flags bit field)
 #define EVENT_FLAG_MIDSTREAM 0x1  // non-SYN TCP drop: established connection killed mid-stream
 #define EVENT_FLAG_STEP_TIER 0x2  // the job's rules decided nothing, and the socket's step's own were asked
+#define EVENT_FLAG_ICMP       0x4  // ICMPv4 block: icmp_detail.type and .code are set (src_ip6, below)
+#define EVENT_FLAG_ICMP_QUOTED 0x8 // ...and the packet an ICMP error quotes: its protocol and addresses
+#define EVENT_FLAG_ICMP_QUOTED_PORTS 0x10 // ...and that packet's TCP or UDP ports
+
+// ICMP error types, the ones that quote the packet they answer (RFC 792):
+// destination unreachable, source quench, redirect, time exceeded,
+// parameter problem.
+#define ICMP_DEST_UNREACH  3
+#define ICMP_SOURCE_QUENCH 4
+#define ICMP_REDIRECT      5
+#define ICMP_TIME_EXCEEDED 11
+#define ICMP_PARAMETERPROB 12
 
 struct blocked_event {
     __u8 ip_version;   // 4 or 6
@@ -92,6 +107,28 @@ struct blocked_event {
 // verify the layout against the Go mirror (TestBlockedEventLayoutMatchesBTF).
 const struct blocked_event *btf_anchor_blocked_event __attribute__((unused));
 
+// What a denied ICMPv4 packet was. An IPv4 event leaves src_ip6 unused, so
+// the detail rides there, present as EVENT_FLAG_ICMP* say: the flags, not
+// the bytes, tell an echo reply (type 0, code 0) from no detail. The quoted
+// packet is the one an ICMP error answers, copied from inside it as it was:
+// on this host's egress, a packet the host received, so its source is the
+// remote side and its destination this host. Addresses and ports stay in
+// network byte order.
+struct icmp_detail {
+    __u8 type;
+    __u8 code;
+    __u8 quoted_proto;
+    __u8 pad;
+    __u32 quoted_saddr;
+    __u32 quoted_daddr;
+    __u16 quoted_sport;
+    __u16 quoted_dport;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct icmp_detail) <= 16, "icmp_detail must fit in blocked_event.src_ip6");
+
+const struct icmp_detail *btf_anchor_icmp_detail __attribute__((unused));
+
 
 // The rule/config maps (map_default_action, map_cidrs, map_ports,
 // map_cidrs_v6, map_ports_v6, map_audit_mode) now live in verdict.h, shared
@@ -103,15 +140,8 @@ struct {
     __uint(max_entries, 256 * 1024);
 } map_events SEC(".maps");
 
-// LRU hash map: socket cookie → PID (populated by cgroup programs, read by
-// TC). The PID is numbered in the daemon's pid namespace when the step
-// tracker is running — see map_task_nspid — so userspace can resolve it.
-struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __type(key, __u64);
-    __type(value, __u32);
-    __uint(max_entries, 65536);
-} map_sock_pid SEC(".maps");
+// map_sock_pid (socket cookie → PID) lives in sock_owner.h, shared with
+// the ICMP-sender hook in sockbpf.c.
 
 // Rate-limit maps for mid-stream drop events: a killed TCP connection
 // retransmits for minutes (and in audit mode non-SYN data segments flow
@@ -209,30 +239,9 @@ struct {
 // map_sock_step (socket cookie → step ordinal) lives in verdict.h, which
 // the verdict reads it through.
 
-// global tid → tgid as numbered in the daemon's pid namespace. Maintained
-// by stepbpf.c (fork/exit tracepoints plus the task iterator that seeds
-// pre-existing tasks); empty when step attribution is off. Kernel-side
-// identity stays global everywhere — this table exists so the pid handed
-// to userspace is one it can look up in its own /proc, which differs from
-// the global number whenever cargowall runs inside a container (ARC
-// runners). Keyed by tid so any thread resolves its process.
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __type(key, __u32);
-    __type(value, __u32);
-    __uint(max_entries, 32768);
-} map_task_nspid SEC(".maps");
+// map_task_nspid (global tid → daemon-namespace tgid) lives in
+// sock_owner.h, with sock_owner_pid, which reads it.
 
-// Helper: the calling thread's process id as userspace should see it — the
-// daemon-namespace tgid when the step tracker has translated this task,
-// the global tgid otherwise (identical outside a pid namespace, and the
-// best available answer while step attribution is off).
-static __always_inline __u32 sock_owner_pid(void) {
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u32 tid = (__u32)pid_tgid;
-    __u32 *ns = bpf_map_lookup_elem(&map_task_nspid, &tid);
-    return ns ? *ns : (__u32)(pid_tgid >> 32);
-}
 
 // Helper: copy the calling thread's step tag, if it has one, onto a socket
 // cookie, over whatever tag it had. Used by the connect/sendmsg hooks
@@ -303,8 +312,9 @@ static __always_inline int midstream_should_emit_v6(const __u8 dst_ip6[16], __u1
     return 1;
 }
 
-// Helper: submit an event for IPv4
-static __always_inline void submit_event_v4(struct __sk_buff *skb, __u32 src_ip, __u32 dst_ip, __u16 src_port, __u16 dst_port, __u8 ip_proto, __u8 is_allowed, __u8 flags) {
+// Helper: submit an event for IPv4. icmp, when not NULL, is copied into
+// src_ip6 (see struct icmp_detail); flags say what of it is set.
+static __always_inline void submit_event_v4_icmp(struct __sk_buff *skb, __u32 src_ip, __u32 dst_ip, __u16 src_port, __u16 dst_port, __u8 ip_proto, __u8 is_allowed, __u8 flags, const struct icmp_detail *icmp) {
     struct blocked_event *evt = bpf_ringbuf_reserve(&map_events, sizeof(*evt), 0);
     if (evt) {
         __builtin_memset(evt, 0, sizeof(*evt));
@@ -316,6 +326,8 @@ static __always_inline void submit_event_v4(struct __sk_buff *skb, __u32 src_ip,
         evt->dst_ip = dst_ip;
         evt->src_port = src_port;
         evt->dst_port = dst_port;
+        if (icmp)
+            __builtin_memcpy(evt->src_ip6, icmp, sizeof(*icmp));
         evt->timestamp = bpf_ktime_get_ns();
         __u64 cookie = bpf_get_socket_cookie(skb);
         __u32 *pid = bpf_map_lookup_elem(&map_sock_pid, &cookie);
@@ -326,10 +338,57 @@ static __always_inline void submit_event_v4(struct __sk_buff *skb, __u32 src_ip,
     }
 }
 
+static __always_inline void submit_event_v4(struct __sk_buff *skb, __u32 src_ip, __u32 dst_ip, __u16 src_port, __u16 dst_port, __u8 ip_proto, __u8 is_allowed, __u8 flags) {
+    submit_event_v4_icmp(skb, src_ip, dst_ip, src_port, dst_port, ip_proto, is_allowed, flags, NULL);
+}
+
 // Helper: emit an IPv4 protocol-block event. dst_port carries the protocol
 // number (userspace keys on src_port==0 && dst_port<256 to decode it).
 static __always_inline void submit_protocol_block_v4(struct __sk_buff *skb, __u32 src_ip, __u32 dst_ip, __u8 ip_proto, __u8 flags) {
     submit_event_v4(skb, src_ip, dst_ip, 0, ip_proto, ip_proto, 0, flags);
+}
+
+static __always_inline int icmp_is_error(__u8 type) {
+    return type == ICMP_DEST_UNREACH || type == ICMP_SOURCE_QUENCH || type == ICMP_REDIRECT ||
+           type == ICMP_TIME_EXCEEDED || type == ICMP_PARAMETERPROB;
+}
+
+// Helper: read what a denied ICMPv4 packet was into d, returning the
+// EVENT_FLAG_ICMP* bits for what was read (0: nothing). Only ever called
+// on the denied path, after the verdict, so a read that fails changes
+// nothing but the event's detail. l4_offset is the ICMP header's.
+static __always_inline __u8 read_icmp_detail(struct __sk_buff *skb, __u32 l4_offset, struct icmp_detail *d) {
+    __u8 tc[2];
+    if (bpf_skb_load_bytes(skb, l4_offset, tc, sizeof(tc)) < 0)
+        return 0;
+    d->type = tc[0];
+    d->code = tc[1];
+    if (!icmp_is_error(tc[0]))
+        return EVENT_FLAG_ICMP;
+
+    // An error quotes the IP header (and at least 8 bytes past it) of the
+    // packet it answers, after its own 8-byte header.
+    struct iphdr q;
+    __u32 q_offset = l4_offset + 8;
+    if (bpf_skb_load_bytes(skb, q_offset, &q, sizeof(q)) < 0)
+        return EVENT_FLAG_ICMP;
+    // Version and IHL from the first byte, not the bitfields, whose order
+    // follows the target's endianness.
+    __u8 q_vihl = *(__u8 *)&q;
+    __u32 q_hlen = (q_vihl & 0x0F) * 4;
+    if ((q_vihl >> 4) != 4 || q_hlen < sizeof(struct iphdr) || q_hlen > 60)
+        return EVENT_FLAG_ICMP;
+    d->quoted_proto = q.protocol;
+    d->quoted_saddr = q.saddr;
+    d->quoted_daddr = q.daddr;
+    if ((q.protocol != IPPROTO_TCP && q.protocol != IPPROTO_UDP) || (bpf_ntohs(q.frag_off) & 0x1FFF) != 0)
+        return EVENT_FLAG_ICMP | EVENT_FLAG_ICMP_QUOTED;
+    __u16 ports[2];
+    if (bpf_skb_load_bytes(skb, q_offset + q_hlen, ports, sizeof(ports)) < 0)
+        return EVENT_FLAG_ICMP | EVENT_FLAG_ICMP_QUOTED;
+    d->quoted_sport = ports[0];
+    d->quoted_dport = ports[1];
+    return EVENT_FLAG_ICMP | EVENT_FLAG_ICMP_QUOTED | EVENT_FLAG_ICMP_QUOTED_PORTS;
 }
 
 // Helper: check if nexthdr is an IPv6 extension header
@@ -453,7 +512,13 @@ static __always_inline int handle_ipv4(struct __sk_buff *skb, __u32 l3_offset) {
         if (is_tcp_syn || ip_proto == IPPROTO_UDP) {
             submit_event_v4(skb, src_ip, dst_ip, src_port, dst_port, ip_proto, 0, tier);
         } else if (ip_proto == IPPROTO_ICMP) {
-            submit_protocol_block_v4(skb, src_ip, dst_ip, ip_proto, tier);
+            // What the packet was, for the event only: read here, after the
+            // verdict, so the allowed path costs what it did. A non-first
+            // fragment has no ICMP header at its L4 offset.
+            struct icmp_detail d;
+            __builtin_memset(&d, 0, sizeof(d));
+            __u8 detail = is_non_first_fragment ? 0 : read_icmp_detail(skb, l3_offset + ip_hlen, &d);
+            submit_event_v4_icmp(skb, src_ip, dst_ip, 0, ip_proto, ip_proto, 0, tier | detail, &d);
         } else if (is_tcp_midstream) {
             // Mid-stream TCP drop: an established connection killed because
             // its destination isn't allowed. Previously silent — invisible

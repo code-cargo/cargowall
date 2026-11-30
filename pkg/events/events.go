@@ -18,10 +18,12 @@ package events
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"unsafe"
 
@@ -114,6 +116,15 @@ const BpfEventFlagMidstream = 0x1
 // EVENT_FLAG_STEP_TIER in tcbpf.c.
 const BpfEventFlagStepTier = 0x2
 
+// Flags for what a denied ICMPv4 packet's event says it was. Mirror
+// EVENT_FLAG_ICMP* in tcbpf.c; the detail rides in SrcIp6, which an IPv4
+// event leaves unused (see icmpDetailFromEvent).
+const (
+	BpfEventFlagICMP            = 0x4  // ICMP type and code are set
+	BpfEventFlagICMPQuoted      = 0x8  // the packet an ICMP error quotes: protocol and addresses
+	BpfEventFlagICMPQuotedPorts = 0x10 // that packet's TCP or UDP ports
+)
+
 // BpfBlockedEvent matches the struct in tcbpf.c
 type BpfBlockedEvent struct {
 	IpVersion   uint8
@@ -165,10 +176,38 @@ func getProtocolName(proto uint8) string {
 
 // IsProtocolBlock reports whether a raw event is the non-TCP/UDP protocol
 // block shape, where dst_port carries the protocol number rather than a port.
+// An ICMPv4 block may carry what the packet was besides, in SrcIp6 behind
+// the BpfEventFlagICMP* bits (icmpDetailFromEvent); the shape is the same.
 // Single source of truth for that encoding: processEvent branches on it and
 // container enrichment keys its origin-record lookup off it.
 func (e *BpfBlockedEvent) IsProtocolBlock() bool {
 	return e.Allowed == 0 && e.SrcPort == 0 && e.DstPort < 256
+}
+
+// icmpDetailFromEvent decodes the ICMP detail cw_tc_egress wrote into an
+// IPv4 protocol block's SrcIp6 (struct icmp_detail in tcbpf.c: type, code,
+// quoted protocol, pad, quoted source and destination address, quoted
+// source and destination port, all in network byte order). Nil when the
+// event carries none.
+func icmpDetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
+	if e.IpVersion == 6 || e.IpProto != 1 || e.Flags&BpfEventFlagICMP == 0 {
+		return nil
+	}
+	b := e.SrcIp6
+	d := &ICMPDetail{Type: b[0], Code: b[1], Name: icmpName(b[0], b[1])}
+	if e.Flags&BpfEventFlagICMPQuoted != 0 {
+		q := &ICMPQuotedPacket{
+			Protocol: getProtocolName(b[2]),
+			SrcIP:    netip.AddrFrom4([4]byte(b[4:8])).String(),
+			DstIP:    netip.AddrFrom4([4]byte(b[8:12])).String(),
+		}
+		if e.Flags&BpfEventFlagICMPQuotedPorts != 0 {
+			q.SrcPort = binary.BigEndian.Uint16(b[12:14])
+			q.DstPort = binary.BigEndian.Uint16(b[14:16])
+		}
+		d.TriggeredBy = q
+	}
+	return d
 }
 
 // ContainerEnricher adopts container attribution onto a TC event that arrived
@@ -245,6 +284,14 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 		applyDenialOutcome(&out, lateAllowed, matchedRule,
 			event.IsProtocolBlock(), event.DstPort, getProtocolName(uint8(event.DstPort)),
 			event.Flags&BpfEventFlagMidstream != 0)
+		if out.Kind == OutcomeProtocolBlocked {
+			out.Audit.ICMP = icmpDetailFromEvent(event)
+			// After enrichment, which may still name a container's process.
+			if inboundICMPAnswer(&out.Audit) {
+				inboundICMPAnswers.report(out, logger)
+				return
+			}
+		}
 	}
 
 	emitOutcome(out, notificationTracker, auditLogger, logger)

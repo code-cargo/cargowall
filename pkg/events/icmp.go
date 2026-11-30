@@ -33,14 +33,19 @@ type ICMPQuotedPacket struct {
 	Protocol string `json:"protocol"`
 	SrcIP    string `json:"src_ip"`
 	DstIP    string `json:"dst_ip"`
-	SrcPort  uint16 `json:"src_port,omitempty"` // TCP or UDP, when the quote reached them
-	DstPort  uint16 `json:"dst_port,omitempty"`
+	// PortsRead is whether the kernel read the TCP or UDP ports (the quote
+	// reached them, and the packet was a first fragment), so that ports read
+	// as 0 are told from ports not read.
+	PortsRead bool   `json:"ports_read,omitempty"`
+	SrcPort   uint16 `json:"src_port"` // meaningful only with PortsRead
+	DstPort   uint16 `json:"dst_port"`
 }
 
 // String renders the packet with its direction explicit, such as
-// "UDP 203.0.113.7:41641 -> 10.1.0.118:5353".
+// "UDP 203.0.113.7:41641 -> 10.1.0.118:5353", without ports when none were
+// read.
 func (q ICMPQuotedPacket) String() string {
-	if q.SrcPort == 0 && q.DstPort == 0 {
+	if !q.PortsRead {
 		return fmt.Sprintf("%s %s -> %s", q.Protocol, q.SrcIP, q.DstIP)
 	}
 	return fmt.Sprintf("%s %s:%d -> %s:%d", q.Protocol, q.SrcIP, q.SrcPort, q.DstIP, q.DstPort)

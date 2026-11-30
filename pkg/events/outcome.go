@@ -456,50 +456,53 @@ func prepareOutcome(configMgr *config.Manager, fw FirewallUpdater, l7 L7LateRegi
 	denial, degraded, audit bool, srcIP, dstIP string, srcPort, dstPort uint16, proto uint8,
 	pid, ordinal uint32,
 ) (out Outcome, lateAllowed bool, matchedRule string) {
-	var hostname string
-	var cnameChain []string
+	out = baseOutcome(denial, audit, srcIP, dstIP, srcPort, dstPort, proto, pid, ordinal)
 	if !degraded {
-		hostname, cnameChain = resolveDestination(configMgr, dstIP, denial, logger)
-		if denial {
-			lateAllowed, matchedRule = tryLateAllow(configMgr, fw, l7, hostname, dstIP,
-				dstPort, proto, ordinal, logger)
-		}
-	}
-
-	displayHostname := hostname
-	if displayHostname == "" {
-		displayHostname = dstIP
-	}
-
-	out = Outcome{
-		Audit: AuditEvent{
-			SrcIP:       srcIP,
-			DstIP:       dstIP,
-			DstHostname: hostname,
-			DstPort:     dstPort,
-			Protocol:    getProtocolName(proto),
-			Process:     lookupProcessName(pid),
-			PID:         pid,
-			CNAMEChain:  cnameChain,
-			StepOrdinal: ordinal,
-		},
-		SrcPort:         srcPort,
-		DisplayHostname: displayHostname,
-		NotifyPort:      dstPort,
-		Enforced:        denial && !audit,
+		lateAllowed, matchedRule = resolveOutcome(&out, configMgr, fw, l7, denial, proto, ordinal, logger)
 	}
 	return out, lateAllowed, matchedRule
 }
 
-// nameOutcome names the destination of an outcome prepared degraded, as a
-// full preparation of a denial would have: the DNS cache, then a reverse
-// lookup. Late-allow, the other part degraded skips, is TCP and UDP only.
-func nameOutcome(out *Outcome, configMgr *config.Manager, logger *slog.Logger) {
-	hostname, chain := resolveDestination(configMgr, out.Audit.DstIP, true, logger)
-	out.Audit.DstHostname, out.Audit.CNAMEChain = hostname, chain
+// baseOutcome is prepareOutcome's record before its destination is named:
+// the addresses, ports and identity the event carried, and whether the
+// datapath enforced a denial.
+func baseOutcome(denial, audit bool, srcIP, dstIP string, srcPort, dstPort uint16, proto uint8,
+	pid, ordinal uint32,
+) Outcome {
+	return Outcome{
+		Audit: AuditEvent{
+			SrcIP:       srcIP,
+			DstIP:       dstIP,
+			DstPort:     dstPort,
+			Protocol:    getProtocolName(proto),
+			Process:     lookupProcessName(pid),
+			PID:         pid,
+			StepOrdinal: ordinal,
+		},
+		SrcPort:         srcPort,
+		DisplayHostname: dstIP,
+		NotifyPort:      dstPort,
+		Enforced:        denial && !audit,
+	}
+}
+
+// resolveOutcome is prepareOutcome's naming step: the destination's name
+// from the DNS cache or a reverse lookup, and for a denial the late-allow
+// reconciliation, onto out.
+func resolveOutcome(out *Outcome, configMgr *config.Manager, fw FirewallUpdater, l7 L7LateRegistrar,
+	denial bool, proto uint8, ordinal uint32, logger *slog.Logger,
+) (lateAllowed bool, matchedRule string) {
+	dstIP := out.Audit.DstIP
+	hostname, cnameChain := resolveDestination(configMgr, dstIP, denial, logger)
+	if denial {
+		lateAllowed, matchedRule = tryLateAllow(configMgr, fw, l7, hostname, dstIP,
+			out.Audit.DstPort, proto, ordinal, logger)
+	}
+	out.Audit.DstHostname, out.Audit.CNAMEChain = hostname, cnameChain
 	if hostname != "" {
 		out.DisplayHostname = hostname
 	}
+	return lateAllowed, matchedRule
 }
 
 // fromContainer reports whether rec's socket is a container's, by the

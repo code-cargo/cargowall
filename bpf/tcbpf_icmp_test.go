@@ -29,6 +29,7 @@ import (
 
 // The EVENT_FLAG_ICMP* bits (tcbpf.c).
 const (
+	eventFlagStepTier    = 0x2 // EVENT_FLAG_STEP_TIER: which tier answered, not what the packet was
 	eventFlagICMP        = 0x4
 	eventFlagICMPRawSock = 0x8
 )

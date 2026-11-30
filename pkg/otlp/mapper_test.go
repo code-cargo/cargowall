@@ -176,7 +176,7 @@ func TestLogRecordFromEvent_ProtocolBlockedICMPDetail(t *testing.T) {
 		Protocol:  "ICMP",
 		Blocked:   true,
 		ICMP: &events.ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable", TriggeredBy: &events.ICMPQuotedPacket{
-			Protocol: "UDP", SrcIP: "34.254.26.219", DstIP: "10.1.0.118", SrcPort: 41641, DstPort: 5353,
+			Protocol: "UDP", SrcIP: "34.254.26.219", DstIP: "10.1.0.118", PortsRead: true, SrcPort: 41641, DstPort: 5353,
 		}},
 	})
 	attrs := attrMap(t, rec.Attributes)

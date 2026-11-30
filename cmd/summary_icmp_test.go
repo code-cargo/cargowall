@@ -39,7 +39,7 @@ func icmpBlock(ts time.Time, d *events.ICMPDetail) events.AuditEvent {
 
 func portUnreachableFrom(port uint16) *events.ICMPDetail {
 	return &events.ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable", TriggeredBy: &events.ICMPQuotedPacket{
-		Protocol: "UDP", SrcIP: "34.254.26.219", DstIP: "10.1.0.118", SrcPort: port, DstPort: 5353,
+		Protocol: "UDP", SrcIP: "34.254.26.219", DstIP: "10.1.0.118", PortsRead: true, SrcPort: port, DstPort: 5353,
 	}}
 }
 

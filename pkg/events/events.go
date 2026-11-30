@@ -208,6 +208,7 @@ func icmpDetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
 			DstIP:    netip.AddrFrom4([4]byte(b[8:12])).String(),
 		}
 		if b[3]&icmpQuotedPorts != 0 {
+			q.PortsRead = true
 			q.SrcPort = binary.BigEndian.Uint16(b[12:14])
 			q.DstPort = binary.BigEndian.Uint16(b[14:16])
 		}
@@ -257,13 +258,13 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 	// set was attributed normally and must not be second-guessed.
 	socketless := event.Pid == 0 && event.StepOrdinal == 0
 
-	// What may be the kernel's ICMP answer to inbound traffic, which is not
-	// a denial (ICMPAnswers.kernelAnswer), is prepared without naming its
-	// destination: no DNS-cache or reverse lookup for an event that is
-	// likely discarded. It is named below if enrichment finds it an owner.
 	// The run's posture, read once: the demotion and the record agree on
 	// whether the datapath dropped this packet.
 	audit := configMgr.IsAuditMode()
+	// What may be the kernel's ICMP answer to inbound traffic, which is not
+	// a denial (ICMPAnswers.kernelAnswer), is decided after enrichment and
+	// before its destination is named: no DNS-cache or reverse lookup for
+	// an event that is discarded.
 	var icmp *ICMPDetail
 	answer := false
 	if event.IsProtocolBlock() {
@@ -271,32 +272,30 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 		answer = icmpAnswers.kernelAnswer(icmp, event.Flags, socketless, !audit)
 	}
 
-	// The resolve → late-allow → base-audit sequence is shared with the
-	// cgroup hook's ReportVerdict — see prepareOutcome in outcome.go. TC
-	// events are otherwise never degraded: this reader already owns the full
+	// The base-audit → resolve → late-allow sequence is shared with the
+	// cgroup hook's ReportVerdict (prepareOutcome in outcome.go), here in its
+	// two steps with enrichment and the ICMP decision between them. TC
+	// events are never degraded: this reader already owns the full
 	// preparation cost by design.
-	out, lateAllowed, matchedRule := prepareOutcome(configMgr, fw, l7, logger,
-		event.Allowed == 0, answer, audit, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
+	denial := event.Allowed == 0
+	out := baseOutcome(denial, audit, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
 		event.Pid, event.StepOrdinal)
-
 	out.Audit.jobJudged = socketless
 	if enricher != nil && socketless {
 		enricher.Enrich(&out.Audit, event)
 	}
-	if answer {
-		// Enrichment may still name an owner: the origin record of a host
-		// flow whose map_sock_pid entry was evicted.
-		if !hasOwner(&out.Audit) {
-			icmpAnswers.report(srcIP, dstIP, func() string {
-				if name := configMgr.LookupHostnameByIP(dstIP); name != "" {
-					return name
-				}
-				return dstIP
-			}, icmp, logger)
-			return
-		}
-		nameOutcome(&out, configMgr, logger)
+	// Enrichment may still name an owner: the origin record of a host flow
+	// whose map_sock_pid entry was evicted.
+	if answer && !hasOwner(&out.Audit) {
+		icmpAnswers.report(srcIP, dstIP, func() string {
+			if name := configMgr.LookupHostnameByIP(dstIP); name != "" {
+				return name
+			}
+			return dstIP
+		}, icmp, logger)
+		return
 	}
+	lateAllowed, matchedRule := resolveOutcome(&out, configMgr, fw, l7, denial, event.IpProto, event.StepOrdinal, logger)
 
 	switch {
 	case event.Allowed == 1:

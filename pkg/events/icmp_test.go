@@ -63,7 +63,7 @@ func TestICMPDetailFromEvent(t *testing.T) {
 	t.Run("an error with the packet it answers", func(t *testing.T) {
 		ev := icmpEvent(allQuoted, portUnreachable)
 		assert.Equal(t, &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable", TriggeredBy: &ICMPQuotedPacket{
-			Protocol: "UDP", SrcIP: "34.254.26.219", DstIP: "10.1.0.118", SrcPort: 41641, DstPort: 5353,
+			Protocol: "UDP", SrcIP: "34.254.26.219", DstIP: "10.1.0.118", PortsRead: true, SrcPort: 41641, DstPort: 5353,
 		}}, icmpDetailFromEvent(&ev))
 	})
 	t.Run("a quoted packet without ports", func(t *testing.T) {
@@ -74,7 +74,19 @@ func TestICMPDetailFromEvent(t *testing.T) {
 		require.NotNil(t, q)
 		assert.Zero(t, q.SrcPort)
 		assert.Zero(t, q.DstPort)
+		assert.False(t, q.PortsRead)
 		assert.Equal(t, "UDP 34.254.26.219 -> 10.1.0.118", q.String())
+	})
+	t.Run("ports read as 0 stay ports", func(t *testing.T) {
+		zero := portUnreachable
+		copy(zero[12:16], []byte{0, 0, 0, 0})
+		ev := icmpEvent(allQuoted, zero)
+		q := icmpDetailFromEvent(&ev).TriggeredBy
+		require.True(t, q.PortsRead)
+		assert.Equal(t, "UDP 34.254.26.219:0 -> 10.1.0.118:0", q.String())
+		b, err := json.Marshal(q)
+		require.NoError(t, err)
+		assert.Contains(t, string(b), `"ports_read":true,"src_port":0,"dst_port":0`, "the log and the JSON agree")
 	})
 	t.Run("an echo reply is detail, told from none by the flag", func(t *testing.T) {
 		ev := icmpEvent(BpfEventFlagICMP, [16]byte{})

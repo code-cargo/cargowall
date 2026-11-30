@@ -131,7 +131,7 @@ func TestSockICMPOwner(t *testing.T) {
 	require.NoError(t, unix.Sendto(raw, echo, 0, dst))
 	evt := readOneEvent(t, events)
 	require.Equal(t, uint8(ipprotoICMP), evt.IpProto)
-	require.Equal(t, uint8(eventFlagICMP|eventFlagICMPRawSock), evt.Flags, "an AF_INET raw ICMP socket's packet")
+	require.Equal(t, uint8(eventFlagICMP|eventFlagICMPRawSock), evt.Flags&^eventFlagStepTier, "an AF_INET raw ICMP socket's packet")
 	require.Equal(t, uint8(8), evt.SrcIp6[0], "echo request")
 	require.Equal(t, self, evt.Pid, "the denied ICMP packet names its sender")
 
@@ -208,7 +208,7 @@ func TestKernelICMPAnswerFlag(t *testing.T) {
 	require.NoError(t, unix.Sendto(remote, []byte("probe"), 0, &unix.SockaddrInet4{Port: 33333, Addr: [4]byte{10, 98, 0, 1}}))
 	evt := readOneEvent(t, events)
 	require.Equal(t, uint8(ipprotoICMP), evt.IpProto)
-	require.Equal(t, uint8(eventFlagICMP|eventFlagICMPRawSock), evt.Flags&^0x2)
+	require.Equal(t, uint8(eventFlagICMP|eventFlagICMPRawSock), evt.Flags&^eventFlagStepTier)
 	require.Equal(t, icmpDetail{3, 3, unix.IPPROTO_UDP, quotedAll, "10.98.0.2", "10.98.0.1", 41641, 33333}, decodeICMPDetail(evt.SrcIp6))
 	require.Zero(t, evt.Pid, "the kernel's socket has no owner")
 	require.Zero(t, evt.StepOrdinal)

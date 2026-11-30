@@ -220,17 +220,34 @@ func verdict(kind expr.VerdictKind) []expr.Any {
 	return []expr.Any{&expr.Verdict{Kind: kind}}
 }
 
+// ctTracked matches a packet nothing has left untracked: one a notrack
+// ahead of this rule exempted from conntrack fails it. Ahead of conntrack a
+// packet has no entry yet, which is not the same state.
+func ctTracked() []expr.Any {
+	zero := binaryutil.NativeEndian.PutUint32(0)
+	return []expr.Any{
+		&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
+		&expr.Bitwise{
+			SourceRegister: 1, DestRegister: 1, Len: 4,
+			Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitUNTRACKED), Xor: zero,
+		},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: zero},
+	}
+}
+
 // ctOriginalZone puts the flow a packet starts in conntrack zone zone, in
 // its original direction alone (nft's "ct original zone set"): the packet
 // matches only entries made in that zone, and the entry it makes is found
 // by no packet outside it, while the flow's replies, which carry no zone,
 // still find that entry by its reply tuple. It takes effect only in a chain
-// that runs ahead of conntrack. key is NFT_CT_ZONE; a test passes one the
-// kernel refuses, to stand in for a kernel built without conntrack zones.
+// that runs ahead of conntrack, and there it tracks even a packet a notrack
+// had exempted, so a rule that must leave those alone matches ctTracked
+// first. key is NFT_CT_ZONE; a test passes one the kernel refuses, to stand
+// in for a kernel built without conntrack zones.
 func ctOriginalZone(key expr.CtKey, zone uint16) []expr.Any {
 	return []expr.Any{
 		&expr.Immediate{Register: 1, Data: binaryutil.NativeEndian.PutUint16(zone)},
-		&expr.Ct{Register: 1, SourceRegister: true, Key: key, Direction: ipCtDirOriginal},
+		ctZoneSet{&expr.Ct{Register: 1, SourceRegister: true, Key: key, Direction: ipCtDirOriginal}},
 	}
 }
 
@@ -238,23 +255,29 @@ func ctOriginalZone(key expr.CtKey, zone uint16) []expr.Any {
 // nf_conntrack_tuple_common.h).
 const ipCtDirOriginal = 0
 
-// marshalExpr is e as one element of a rule's expression list.
-// google/nftables encodes every expression but a ct statement that sets a
-// key: there it writes a direction only for the address and port keys,
-// which cannot be set, and as four bytes where the kernel reads one. A zone
-// set without its direction would hold both directions of the flow, and the
-// flow's replies, which arrive in no zone, would never find it. So that one
-// is encoded here, with its direction always written.
+// ctZoneSet is the ct statement that sets a flow's zone in one direction.
+// google/nftables cannot encode it: for a ct statement that sets a key it
+// writes no direction, and where it writes one, for a key it reads, it
+// writes four bytes where the kernel reads one. A zone set without its
+// direction would hold both directions of the flow, and the flow's replies,
+// which arrive in no zone, would never find it. So marshalExpr encodes this
+// one. It embeds the library's expression only to be one in a rule's list:
+// expr.Any's methods are unexported, and the embedded ones are never called.
+type ctZoneSet struct{ *expr.Ct }
+
+// marshalExpr is e as one element of a rule's expression list: the
+// library's encoding of every expression but a ctZoneSet, which is encoded
+// here with its direction.
 func marshalExpr(fam tableFamily, e expr.Any) ([]byte, error) {
-	ct, ok := e.(*expr.Ct)
-	if !ok || !ct.SourceRegister {
+	set, ok := e.(ctZoneSet)
+	if !ok {
 		return expr.Marshal(byte(fam), e)
 	}
 	data := netlink.NewAttributeEncoder()
 	data.ByteOrder = binary.BigEndian
-	data.Uint32(unix.NFTA_CT_KEY, uint32(ct.Key))
-	data.Uint32(unix.NFTA_CT_SREG, ct.Register)
-	data.Uint8(unix.NFTA_CT_DIRECTION, uint8(ct.Direction))
+	data.Uint32(unix.NFTA_CT_KEY, uint32(set.Key))
+	data.Uint32(unix.NFTA_CT_SREG, set.Register)
+	data.Uint8(unix.NFTA_CT_DIRECTION, uint8(set.Direction))
 	b, err := data.Encode()
 	if err != nil {
 		return nil, err
@@ -265,11 +288,12 @@ func marshalExpr(fam tableFamily, e expr.Any) ([]byte, error) {
 	})
 }
 
-// redirectChain is one base chain of a table, the redirect's or a guard's,
-// and its rules, in order.
+// redirectChain is one chain of a table, the redirect's or a guard's, and
+// its rules, in order: a base chain, or with no kind a regular one, which no
+// hook runs.
 type redirectChain struct {
 	name     string
-	kind     string // nft chain type: "nat" or "filter"
+	kind     string // nft chain type: "nat" or "filter"; "" for a regular chain
 	hook     uint32 // NF_INET_*
 	priority int32
 	rules    [][]expr.Any
@@ -312,6 +336,9 @@ func chainMsgs(fam tableFamily, table string, c redirectChain) ([]netlink.Messag
 	chain, err := nftMsg(fam, unix.NFT_MSG_NEWCHAIN, netlink.Create, func(ae *netlink.AttributeEncoder) {
 		ae.String(unix.NFTA_CHAIN_TABLE, table)
 		ae.String(unix.NFTA_CHAIN_NAME, c.name)
+		if c.kind == "" {
+			return
+		}
 		ae.Nested(unix.NFTA_CHAIN_HOOK, func(hook *netlink.AttributeEncoder) error {
 			hook.Uint32(unix.NFTA_HOOK_HOOKNUM, c.hook)
 			hook.Uint32(unix.NFTA_HOOK_PRIORITY, uint32(c.priority))

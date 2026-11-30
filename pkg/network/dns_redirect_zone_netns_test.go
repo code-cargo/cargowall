@@ -18,32 +18,41 @@ package network
 
 import (
 	"bytes"
-	"errors"
+	"encoding/binary"
 	"log/slog"
 	"net"
-	"os"
 	"testing"
-	"time"
 
+	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
-// queryFrom sends payload to addr from local port sport, marked as the
-// proxy's own when marked, and returns the socket. Once it is closed the
-// next sender can take the port, while the flow's conntrack entry is still
-// live.
-func queryFrom(t *testing.T, sport int, addr, payload string, marked bool) *net.UDPConn {
+// dnsFlows counts the DNS flows conntrack holds: those in the proxy's zone,
+// in the original direction, and those in none. A DNS flow in any other
+// zone, or in one that holds both its directions, fails the test: the
+// redirect sets neither, and a flow held in both would be hidden from its
+// own replies.
+func dnsFlows(t *testing.T) (own, others int) {
 	t.Helper()
-	d := net.Dialer{LocalAddr: &net.UDPAddr{Port: sport}}
-	if marked {
-		d.Control = MarkDNSProxySocket
+	conn, err := dialCt()
+	require.NoError(t, err)
+	defer conn.Close()
+	tuples, err := dumpTuples(conn, unix.AF_UNSPEC, ctTuple.isDNS)
+	require.NoError(t, err)
+	for _, ct := range tuples {
+		require.Zero(t, ct.zone, "a DNS flow in a zone in both directions: %+v", ct)
+		switch ct.origZone {
+		case DNSProxyCtZone:
+			own++
+		case 0:
+			others++
+		default:
+			require.Fail(t, "a DNS flow in a zone the redirect never set", "%+v", ct)
+		}
 	}
-	c, err := d.Dial(ipNet("udp", addr), addr)
-	require.NoError(t, err)
-	_, err = c.Write([]byte(payload))
-	require.NoError(t, err)
-	return c.(*net.UDPConn)
+	return own, others
 }
 
 // TestDNSRedirect_OwnQueriesApart: the proxy's own queries and the DNS the
@@ -65,25 +74,9 @@ func TestDNSRedirect_OwnQueriesApart(t *testing.T) {
 	r := NewDNSRedirect(discardLogger())
 	require.NoError(t, r.Install(RedirectSpec{IPv6: true}))
 	t.Cleanup(func() { _ = r.Teardown() })
-	require.NoError(t, r.OwnZoneRefused())
-
-	// left reports whether a packet carrying payload left by cw0 within
-	// wait: what the kernel routes out of a TUN is what a read of it returns.
-	left := func(payload string, wait time.Duration) bool {
-		buf := make([]byte, 2048)
-		for end := time.Now().Add(wait); time.Now().Before(end); {
-			require.NoError(t, wire.SetReadDeadline(end))
-			n, err := wire.Read(buf)
-			if errors.Is(err, os.ErrDeadlineExceeded) {
-				return false
-			}
-			require.NoError(t, err)
-			if bytes.Contains(buf[:n], []byte(payload)) {
-				return true
-			}
-		}
-		return false
-	}
+	require.NoError(t, r.zoneRefused)
+	require.Equal(t, 2, redirectRules(t)["inet rawoutput"])
+	require.Empty(t, tableRules(t, probeTable), "asking the kernel about the zone must leave nothing in place")
 
 	for i, c := range []struct {
 		resolver string
@@ -104,7 +97,7 @@ func TestDNSRedirect_OwnQueriesApart(t *testing.T) {
 		got, _ := received(t, c.proxy, arrives)
 		require.Equal(t, "job-first", got, "%s: the query must reach the proxy", c.resolver)
 		own := queryFrom(t, port, c.resolver, "own-second", true)
-		require.True(t, left("own-second", arrives),
+		require.True(t, leftBy(t, wire, "own-second", arrives),
 			"%s: the proxy's own query, from a port a redirected query just used, must leave for its resolver", c.resolver)
 		got, _ = received(t, c.proxy, absent)
 		require.Empty(t, got, "%s: the proxy's own query came back to the proxy", c.resolver)
@@ -114,45 +107,103 @@ func TestDNSRedirect_OwnQueriesApart(t *testing.T) {
 
 		// The proxy's own query's port, then a query to redirect from it.
 		queryFrom(t, port+1, c.resolver, "own-first", true).Close()
-		require.True(t, left("own-first", arrives), "%s: the proxy's own query must leave for its resolver", c.resolver)
+		require.True(t, leftBy(t, wire, "own-first", arrives), "%s: the proxy's own query must leave for its resolver",
+			c.resolver)
 		queryFrom(t, port+1, c.resolver, "job-second", false).Close()
 		got, _ = received(t, c.proxy, arrives)
 		require.Equal(t, "job-second", got,
 			"%s: a query from a port the proxy's own query just used must reach the proxy", c.resolver)
-		require.False(t, left("job-second", absent), "%s: the query left for the resolver it named", c.resolver)
+		require.False(t, leftBy(t, wire, "job-second", absent), "%s: the query left for the resolver it named", c.resolver)
 	}
 
-	conn, err := dialCt()
-	require.NoError(t, err)
-	defer conn.Close()
-	dns := func() (own, others int) {
-		tuples, err := dumpTuples(conn, unix.AF_UNSPEC, ctTuple.isDNS)
-		require.NoError(t, err)
-		for _, ct := range tuples {
-			require.Zero(t, ct.zone, "no flow is in a zone in both directions: its replies would never find it")
-			switch ct.origZone {
-			case DNSProxyCtZone:
-				own++
-			case 0:
-				others++
-			default:
-				require.Fail(t, "a DNS flow in a zone the redirect never set", "%+v", ct)
-			}
-		}
-		return own, others
-	}
-	own, others := dns()
+	own, others := dnsFlows(t)
 	require.Equal(t, 4, own, "each of the proxy's own queries must have a flow of its own, in its zone")
 	require.Equal(t, 4, others, "each redirected query must have a flow of its own, in no zone")
 	require.NoError(t, FlushDNSConntrack(discardLogger(), true))
-	own, others = dns()
+	own, others = dnsFlows(t)
 	require.Zero(t, own+others, "the flush must delete DNS flows in the proxy's zone as well as the rest")
+}
+
+// TestDNSRedirect_OwnQueriesTCP: the proxy's own DNS over TCP works through
+// its zone. The SYN of a marked connection leaves for the resolver; the
+// resolver's SYN-ACK, a sport-53 packet off the wire of the kind the input
+// guard drops when it opens a flow, finds the flow by its reply tuple and
+// completes the handshake; and the handshake's ACK, a later segment of the
+// same socket, follows it out. The flow is in the proxy's zone throughout.
+func TestDNSRedirect_OwnQueriesTCP(t *testing.T) {
+	enterNetns(t)
+	local, remote := net.IPv4(10, 53, 0, 1), net.IPv4(10, 53, 0, 2)
+	wire := addTun(t, "cw0", local)
+	r := NewDNSRedirect(discardLogger())
+	require.NoError(t, r.Install(RedirectSpec{}))
+	t.Cleanup(func() { _ = r.Teardown() })
+	require.NoError(t, r.zoneRefused)
+
+	// A non-blocking connect on a raw descriptor: the test's goroutine must
+	// stay on its thread, in its namespace, so the dial cannot wait on
+	// another one for a SYN-ACK only this one can send.
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer unix.Close(fd)
+	require.NoError(t, unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, DNSProxyFWMark))
+	require.ErrorIs(t, unix.Connect(fd, &unix.SockaddrInet4{Port: 53, Addr: [4]byte(remote.To4())}), unix.EINPROGRESS)
+
+	syn := tcp4Left(t, wire, 53, tcpSYN, arrives)
+	require.NotNil(t, syn, "the proxy's own TCP connection must leave for its resolver")
+	sport, seq := binary.BigEndian.Uint16(syn), binary.BigEndian.Uint32(syn[4:])
+	_, err = wire.Write(tcp4Segment(remote, local, 53, sport, 7000, seq+1, tcpSYN|tcpACK))
+	require.NoError(t, err)
+
+	ack := tcp4Left(t, wire, 53, tcpACK, arrives)
+	require.NotNil(t, ack, "the resolver's SYN-ACK must reach the proxy's own connection, which then acknowledges it")
+	require.EqualValues(t, 7001, binary.BigEndian.Uint32(ack[8:]))
+	ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}, int(arrives.Milliseconds()))
+	require.NoError(t, err)
+	require.Equal(t, 1, ready, "the connection never completed")
+	soerr, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+	require.NoError(t, err)
+	require.Zero(t, soerr, "the connection failed")
+
+	own, others := dnsFlows(t)
+	require.Equal(t, 1, own, "the connection's flow must be in the proxy's zone")
+	require.Zero(t, others, "the connection's later segments must not open a flow outside the zone")
+}
+
+// TestDNSRedirect_OwnQueriesUntracked: DNS the host has left untracked stays
+// untracked. Setting a zone tracks a packet, even one a notrack ahead of it
+// exempted, so the zone rules pass those over: the proxy's own query still
+// leaves for its resolver, and conntrack holds no flow for it.
+func TestDNSRedirect_OwnQueriesUntracked(t *testing.T) {
+	enterNetns(t)
+	wire := addTun(t, "cw0", net.IPv4(10, 53, 0, 1))
+
+	// The host's own table: nothing this namespace sends is tracked.
+	host, err := nftables.New()
+	require.NoError(t, err)
+	table := host.AddTable(&nftables.Table{Family: nftables.TableFamilyIPv4, Name: "host"})
+	raw := host.AddChain(&nftables.Chain{
+		Name: "raw", Table: table, Type: nftables.ChainTypeFilter,
+		Hooknum: nftables.ChainHookOutput, Priority: nftables.ChainPriorityRaw,
+	})
+	host.AddRule(&nftables.Rule{Table: table, Chain: raw, Exprs: []expr.Any{&expr.Notrack{}}})
+	require.NoError(t, host.Flush())
+
+	r := NewDNSRedirect(discardLogger())
+	require.NoError(t, r.Install(RedirectSpec{}))
+	t.Cleanup(func() { _ = r.Teardown() })
+	require.NoError(t, r.zoneRefused)
+
+	query(t, "10.53.0.2:53", "untracked", true)
+	require.True(t, leftBy(t, wire, "untracked", arrives), "the proxy's own query must leave for its resolver")
+	own, others := dnsFlows(t)
+	require.Zero(t, own+others, "a query the host left untracked must stay untracked")
 }
 
 // TestDNSRedirect_OwnZoneRefused: a kernel built without conntrack zones,
 // which a ct key no kernel has stands in for, gets the same redirect without
-// the proxy's own queries' zone. OwnZoneRefused says why, a warning says
-// what it costs, and the zone is not asked for again.
+// the proxy's own queries' zone, and a warning that says what it costs. The
+// refusal is the zone's alone: the family and the owner flag are as the
+// kernel takes them.
 func TestDNSRedirect_OwnZoneRefused(t *testing.T) {
 	enterNetns(t)
 	addTun(t, "cw0", net.IPv4(10, 53, 0, 1))
@@ -165,10 +216,11 @@ func TestDNSRedirect_OwnZoneRefused(t *testing.T) {
 	require.NoError(t, r.Install(RedirectSpec{IPv6: true}), "a refused zone must not cost the redirect")
 	t.Cleanup(func() { _ = r.Teardown() })
 
-	require.ErrorIs(t, r.OwnZoneRefused(), unix.EOPNOTSUPP)
+	require.ErrorIs(t, r.zoneRefused, unix.EOPNOTSUPP)
 	require.Nil(t, r.IPv6Refused(), "the zone's refusal must not be taken for the family's")
 	require.Equal(t, owns, r.owned, "the zone's refusal must not be taken for the owner flag's")
 	require.Equal(t, map[string]int{"inet output": 10, "inet input": 2}, redirectRules(t))
+	require.Empty(t, tableRules(t, probeTable), "asking the kernel about the zone must leave nothing in place")
 	require.Contains(t, logged.String(), "level=WARN")
 	require.Contains(t, logged.String(), "CONFIG_NF_CONNTRACK_ZONES")
 	require.Contains(t, logged.String(), "own_queries_zone=false")

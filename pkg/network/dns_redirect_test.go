@@ -287,9 +287,10 @@ func TestRedirectChains_Order(t *testing.T) {
 // so the other chains stand as they do without it: a filter chain on
 // locally generated packets that runs ahead of conntrack and behind raw,
 // whose two rules, UDP and TCP, match the proxy's marked port-53 queries
-// and nothing else, read no address (so they hold for IPv6 as they are),
-// and put the flow in the zone in its original direction. Encoded, the
-// statement carries that direction as the one byte the kernel reads.
+// that nothing has left untracked, and nothing else, read no address (so
+// they hold for IPv6 as they are), and put the flow in the zone in its
+// original direction. Encoded, the statement carries that direction as the
+// one byte the kernel reads, and no other statement is encoded here.
 func TestRedirectChains_OwnZone(t *testing.T) {
 	ownZone := ctOriginalZone(expr.CtKeyZONE, DNSProxyCtZone)
 	both := containerListeners{v4: net.IP(ContainerDNSIPv4.AsSlice()), v6: net.IP(ContainerDNSIPv6.AsSlice())}
@@ -306,11 +307,11 @@ func TestRedirectChains_OwnZone(t *testing.T) {
 		require.Equal(t, "filter", raw.kind)
 		require.EqualValues(t, unix.NF_INET_LOCAL_OUT, raw.hook)
 		require.Less(t, raw.priority, int32(-200), "the zone is read by conntrack, at -200")
-		require.Greater(t, raw.priority, int32(-300), "a host's own notrack at raw comes first")
+		require.Greater(t, raw.priority, int32(-300), "a host's own notrack at raw must run first, to be seen")
 		require.Len(t, raw.rules, 2, "one rule for UDP and one for TCP")
 		for i, proto := range []byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
 			rule := raw.rules[i]
-			want := slices.Concat(l4proto(proto), port(dstPort, 53), markIs(DNSProxyFWMark), ownZone)
+			want := slices.Concat(l4proto(proto), port(dstPort, 53), markIs(DNSProxyFWMark), ctTracked(), ownZone)
 			require.Equal(t, want, rule, "ipv6 %v rule %d", ipv6, i)
 		}
 	}
@@ -335,13 +336,20 @@ func TestRedirectChains_OwnZone(t *testing.T) {
 	}, got)
 	require.Equal(t, binaryutil.NativeEndian.PutUint16(DNSProxyCtZone), ownZone[0].(*expr.Immediate).Data)
 
-	// Every other expression is still the library's encoding.
-	read := &expr.Ct{Register: 1, Key: expr.CtKeySTATE}
-	want, err := expr.Marshal(byte(familyInet), read)
-	require.NoError(t, err)
-	b, err = marshalExpr(familyInet, read)
-	require.NoError(t, err)
-	require.Equal(t, want, b)
+	require.IsType(t, ctZoneSet{}, set)
+
+	// Every other expression is still the library's encoding, a ct statement
+	// that reads a key or sets another one included.
+	for _, other := range []expr.Any{
+		&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
+		&expr.Ct{Register: 1, SourceRegister: true, Key: expr.CtKeyMARK},
+	} {
+		want, err := expr.Marshal(byte(familyInet), other)
+		require.NoError(t, err)
+		b, err = marshalExpr(familyInet, other)
+		require.NoError(t, err)
+		require.Equal(t, want, b)
+	}
 }
 
 // A container DNS address's guard, in a table of its family: input drops

@@ -123,6 +123,7 @@ const (
 	BpfEventFlagICMP            = 0x4  // ICMP type and code are set
 	BpfEventFlagICMPQuoted      = 0x8  // the packet an ICMP error quotes: protocol and addresses
 	BpfEventFlagICMPQuotedPorts = 0x10 // that packet's TCP or UDP ports
+	BpfEventFlagICMPRawSock     = 0x20 // its socket is an AF_INET raw ICMP socket, the kernel's own ICMP socket's shape
 )
 
 // BpfBlockedEvent matches the struct in tcbpf.c
@@ -210,29 +211,6 @@ func icmpDetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
 	return d
 }
 
-// adoptEnrichment copies onto a prepared socketless event's record what
-// container enrichment, run on e beforehand, attributed: the fields
-// ContainerEnricher writes, on a record that had none of them (no pid, no
-// process, no step tag) and the event's own source.
-func adoptEnrichment(a, e *AuditEvent) {
-	if e.StepOrdinal != 0 {
-		a.StepOrdinal = e.StepOrdinal
-	}
-	if e.PID != 0 {
-		a.PID = e.PID
-	}
-	if e.Process != "" {
-		a.Process = e.Process
-	}
-	if e.SrcIP != "" {
-		a.SrcIP = e.SrcIP
-	}
-	a.ContainerOrigin = a.ContainerOrigin || e.ContainerOrigin
-	if e.ContainerID != "" {
-		a.ContainerID = e.ContainerID
-	}
-}
-
 // ContainerEnricher adopts container attribution onto a TC event that arrived
 // with no socket identity (pid 0, ordinal 0) — the signature of a NATed
 // container flow, whose socket sits behind a netns crossing the TC hook
@@ -274,27 +252,19 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 	// set was attributed normally and must not be second-guessed.
 	socketless := event.Pid == 0 && event.StepOrdinal == 0
 
-	// An ICMP answer with no owner is the kernel's answer to inbound
-	// traffic, not a denial (see hasOwner): decided here, before any
-	// preparation, so it costs no reverse lookup. Its enrichment, which may
-	// still name an owner, is kept for the event's own record if it does.
+	// The kernel's ICMP answer to inbound traffic is not a denial (see
+	// kernelICMPAnswer): decided here, before any preparation, so it costs
+	// no reverse lookup.
 	var icmp *ICMPDetail
-	var enriched *AuditEvent
 	if event.Allowed == 0 && event.IsProtocolBlock() {
 		icmp = icmpDetailFromEvent(event)
-		if icmpAnswer(icmp) && socketless {
-			enriched = &AuditEvent{}
-			if enricher != nil {
-				enricher.Enrich(enriched, event)
+		if kernelICMPAnswer(icmp, event.Flags, socketless, icmpOwnersRecorded.Load()) {
+			display := configMgr.LookupHostnameByIP(dstIP)
+			if display == "" {
+				display = dstIP
 			}
-			if !hasOwner(enriched) {
-				display := configMgr.LookupHostnameByIP(dstIP)
-				if display == "" {
-					display = dstIP
-				}
-				inboundICMPAnswers.report(srcIP, dstIP, display, !configMgr.IsAuditMode(), icmp, logger)
-				return
-			}
+			inboundICMPAnswers.report(srcIP, dstIP, display, !configMgr.IsAuditMode(), icmp, logger)
+			return
 		}
 	}
 
@@ -307,10 +277,7 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 		event.Pid, event.StepOrdinal)
 
 	out.Audit.jobJudged = socketless
-	switch {
-	case enriched != nil:
-		adoptEnrichment(&out.Audit, enriched)
-	case enricher != nil && socketless:
+	if enricher != nil && socketless {
 		enricher.Enrich(&out.Audit, event)
 	}
 

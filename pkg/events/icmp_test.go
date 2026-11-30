@@ -19,8 +19,13 @@ package events
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -88,7 +93,34 @@ func TestBpfEventICMPFlagsMatchTcSource(t *testing.T) {
 		"EVENT_FLAG_ICMP":              BpfEventFlagICMP,
 		"EVENT_FLAG_ICMP_QUOTED":       BpfEventFlagICMPQuoted,
 		"EVENT_FLAG_ICMP_QUOTED_PORTS": BpfEventFlagICMPQuotedPorts,
+		"EVENT_FLAG_ICMP_RAW_SOCK":     BpfEventFlagICMPRawSock,
 	})
+}
+
+// The error types cw_tc_egress reads a quote for (icmp_is_error in tcbpf.c)
+// are the ones ClassifyICMP calls errors: a type in one list and not the
+// other would demote a packet the kernel read no quote for, or the reverse.
+func TestICMPErrorTypesMatchTcSource(t *testing.T) {
+	src, err := os.ReadFile("../../bpf/tcbpf.c")
+	require.NoError(t, err)
+	body := regexp.MustCompile(`(?s)static __always_inline int icmp_is_error\(__u8 type\) \{(.*?)\n\}`).FindSubmatch(src)
+	require.NotNil(t, body, "tcbpf.c must define icmp_is_error")
+	var inC []uint8
+	for _, m := range regexp.MustCompile(`type == (ICMP_[A-Z_]+)`).FindAllSubmatch(body[1], -1) {
+		def := regexp.MustCompile(`(?m)^#define ` + string(m[1]) + `\s+(\d+)\b`).FindSubmatch(src)
+		require.NotNil(t, def, "tcbpf.c must #define %s", m[1])
+		n, err := strconv.ParseUint(string(def[1]), 10, 8)
+		require.NoError(t, err)
+		inC = append(inC, uint8(n))
+	}
+	var inGo []uint8
+	for typ := range 256 {
+		if ClassifyICMP(uint8(typ)) == ICMPError {
+			inGo = append(inGo, uint8(typ))
+		}
+	}
+	slices.Sort(inC)
+	assert.Equal(t, inGo, inC)
 }
 
 func TestClassifyICMP(t *testing.T) {
@@ -116,7 +148,7 @@ func TestICMPDetailSummary(t *testing.T) {
 	assert.Empty(t, none.Summary())
 	assert.Equal(t, "echo-request", (&ICMPDetail{Type: 8, Name: "echo-request"}).Summary())
 	ev := icmpEvent(allQuoted, portUnreachable)
-	assert.Equal(t, "port-unreachable, answering UDP", icmpDetailFromEvent(&ev).Summary())
+	assert.Equal(t, "port-unreachable answering UDP", icmpDetailFromEvent(&ev).Summary())
 }
 
 // icmpRun is what processEvent made of one event: the log, the audit
@@ -128,40 +160,14 @@ type icmpRun struct {
 }
 
 // processICMP runs events through processEvent under a deny-all policy, in
-// enforce or audit mode, with a fresh once-per-destination log.
-func processICMP(t *testing.T, audit bool, evs ...BpfBlockedEvent) icmpRun {
+// enforce or audit mode, with a fresh log of dropped answers, and the ping
+// and raw socket hook attached or not.
+func processICMP(t *testing.T, audit, hook bool, evs ...BpfBlockedEvent) icmpRun {
 	t.Helper()
-	return processICMPEnriched(t, audit, nil, evs...)
-}
-
-// icmpEnricher attributes every event it is asked about as attr says.
-type icmpEnricher struct {
-	attr  AuditEvent
-	calls int
-}
-
-func (f *icmpEnricher) Enrich(a *AuditEvent, _ *BpfBlockedEvent) {
-	f.calls++
-	if f.attr.PID != 0 {
-		a.PID = f.attr.PID
-	}
-	if f.attr.Process != "" && a.Process == "" {
-		a.Process = f.attr.Process
-	}
-	if f.attr.StepOrdinal != 0 {
-		a.StepOrdinal = f.attr.StepOrdinal
-	}
-	a.ContainerOrigin = a.ContainerOrigin || f.attr.ContainerOrigin
-	if f.attr.ContainerID != "" {
-		a.ContainerID = f.attr.ContainerID
-	}
-}
-
-// processICMPEnriched is processICMP with container enrichment.
-func processICMPEnriched(t *testing.T, audit bool, enricher ContainerEnricher, evs ...BpfBlockedEvent) icmpRun {
-	t.Helper()
+	SetICMPOwnersRecorded(hook)
+	t.Cleanup(func() { SetICMPOwnersRecorded(false) })
 	saved := inboundICMPAnswers
-	inboundICMPAnswers = newInboundICMPLog(4096)
+	inboundICMPAnswers = newInboundICMPLog(inboundICMPAnswerDestinations)
 	t.Cleanup(func() { inboundICMPAnswers = saved })
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -176,7 +182,7 @@ func processICMPEnriched(t *testing.T, audit bool, enricher ContainerEnricher, e
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	for _, ev := range evs {
 		reverseDNS.reset()
-		processEvent(makeBpfEvent(ev), cm, NewNotificationTracker(sm, logger), auditLogger, nil, nil, logger, enricher)
+		processEvent(makeBpfEvent(ev), cm, NewNotificationTracker(sm, logger), auditLogger, nil, nil, logger, nil)
 	}
 	return icmpRun{log: buf.String(), audits: readAuditEvents(t, auditPath), notified: sm.calls}
 }
@@ -184,7 +190,7 @@ func processICMPEnriched(t *testing.T, audit bool, enricher ContainerEnricher, e
 // The ops log line and the audit record carry the detail when the event
 // has it, and nothing new when it doesn't.
 func TestProcessEvent_ICMPDetail(t *testing.T) {
-	r := processICMP(t, false, icmpEvent(allQuoted, portUnreachable))
+	r := processICMP(t, false, true, icmpEvent(allQuoted, portUnreachable))
 	require.Len(t, r.audits, 1)
 	audit := r.audits[0]
 	assert.Equal(t, EventProtocolBlocked, audit.EventType)
@@ -195,73 +201,62 @@ func TestProcessEvent_ICMPDetail(t *testing.T) {
 	assert.Equal(t, "port-unreachable", audit.ICMP.Name)
 	assert.Equal(t, uint16(41641), audit.ICMP.TriggeredBy.SrcPort)
 
-	r = processICMP(t, false, icmpEvent(BpfEventFlagICMP, [16]byte{8}))
+	r = processICMP(t, false, true, icmpEvent(BpfEventFlagICMP, [16]byte{8}))
 	assert.Contains(t, r.log, "icmp_type=8 icmp_code=0 icmp=echo-request process=")
 	assert.NotContains(t, r.log, "triggered_by")
 	require.Len(t, r.audits, 1)
 	assert.Nil(t, r.audits[0].ICMP.TriggeredBy)
 
-	r = processICMP(t, false, icmpEvent(0, [16]byte{}))
+	r = processICMP(t, false, true, icmpEvent(0, [16]byte{}))
 	assert.NotContains(t, r.log, "icmp_type")
 	require.Len(t, r.audits, 1)
 	assert.Nil(t, r.audits[0].ICMP)
 }
 
-// A reply or error no known process sent is the kernel answering inbound
-// traffic: dropped, but no denial (no audit record, no notification, an
-// Info line instead). Everything else stays a protocol block.
+// kernelAnswer is the kernel's own ICMP answer as TC reports it: sent on
+// the kernel's ICMP socket (the raw-socket flag), with no owner recorded.
+func kernelAnswer(flags uint8, detail [16]byte) BpfBlockedEvent {
+	ev := icmpEvent(flags|BpfEventFlagICMPRawSock, detail)
+	ev.Pid = 0
+	return ev
+}
+
+// The kernel's reply or error to inbound traffic is dropped, but no denial
+// (no audit record, no notification, an Info line instead), and only that.
+// Everything else stays a protocol block as before.
 func TestProcessEvent_InboundICMPAnswer(t *testing.T) {
 	echoRequest := [16]byte{8}
 	echoReply := [16]byte{0}
 	timeExceeded := [16]byte{11, 0, unix.IPPROTO_UDP, 0, 34, 254, 26, 219, 10, 1, 0, 118}
 	routerAdvert := [16]byte{9}
+	stepTagged := kernelAnswer(allQuoted, portUnreachable)
+	stepTagged.StepOrdinal = 7
+	owned := kernelAnswer(allQuoted, portUnreachable)
+	owned.Pid = 4242
+	forwarded := kernelAnswer(allQuoted, portUnreachable)
+	forwarded.Flags &^= BpfEventFlagICMPRawSock
 	for _, tc := range []struct {
-		name     string
-		flags    uint8
-		detail   [16]byte
-		owned    bool
-		denial   bool
-		ordinal  uint32     // the socket's step tag
-		enriched AuditEvent // what container enrichment attributes
+		name   string
+		ev     BpfBlockedEvent
+		hook   bool
+		denial bool
 	}{
-		{"unowned port unreachable", allQuoted, portUnreachable, false, false, 0, AuditEvent{}},
-		{"unowned echo reply", BpfEventFlagICMP, echoReply, false, false, 0, AuditEvent{}},
-		{"unowned time exceeded", BpfEventFlagICMP | BpfEventFlagICMPQuoted, timeExceeded, false, false, 0, AuditEvent{}},
-		{"unowned echo request", BpfEventFlagICMP, echoRequest, false, true, 0, AuditEvent{}},
-		{"unowned unclassified type", BpfEventFlagICMP, routerAdvert, false, true, 0, AuditEvent{}},
-		{"owned port unreachable", allQuoted, portUnreachable, true, true, 0, AuditEvent{}},
-		{"owned echo reply", BpfEventFlagICMP, echoReply, true, true, 0, AuditEvent{}},
-		{"owned echo request", BpfEventFlagICMP, echoRequest, true, true, 0, AuditEvent{}},
-		{"no detail, unowned", 0, [16]byte{}, false, true, 0, AuditEvent{}},
-		{"no detail, owned", 0, [16]byte{}, true, true, 0, AuditEvent{}},
-		// A kernel socket is never step-tagged and never joins a container:
-		// any of these is a job process's socket, though no pid was recorded.
-		{"step-tagged port unreachable", allQuoted, portUnreachable, false, true, 7, AuditEvent{}},
-		{"port unreachable enrichment gives a pid", allQuoted, portUnreachable, false, true, 0, AuditEvent{PID: 31337}},
-		{"port unreachable enrichment gives a step", allQuoted, portUnreachable, false, true, 0, AuditEvent{StepOrdinal: 9}},
-		{"port unreachable enrichment gives a container", allQuoted, portUnreachable, false, true, 0, AuditEvent{ContainerOrigin: true, ContainerID: "abcdef123456"}},
-		{"port unreachable enrichment ambiguous between containers", allQuoted, portUnreachable, false, true, 0, AuditEvent{ContainerOrigin: true}},
-		{"echo reply enrichment finds nothing", BpfEventFlagICMP, echoReply, false, false, 0, AuditEvent{}},
+		{"the kernel's port unreachable", kernelAnswer(allQuoted, portUnreachable), true, false},
+		{"the kernel's echo reply", kernelAnswer(BpfEventFlagICMP, echoReply), true, false},
+		{"the kernel's time exceeded", kernelAnswer(BpfEventFlagICMP|BpfEventFlagICMPQuoted, timeExceeded), true, false},
+		{"hook absent: reported", kernelAnswer(allQuoted, portUnreachable), false, true},
+		{"no raw-socket flag (a forwarded packet, a container's own kernel's answer, AF_PACKET)", forwarded, true, true},
+		{"raw ICMP socket with an owner", owned, true, true},
+		{"raw ICMP socket with a step tag", stepTagged, true, true},
+		{"echo request on the kernel's socket shape", kernelAnswer(BpfEventFlagICMP, echoRequest), true, true},
+		{"unclassified type", kernelAnswer(BpfEventFlagICMP, routerAdvert), true, true},
+		{"no detail", kernelAnswer(0, [16]byte{}), true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ev := icmpEvent(tc.flags, tc.detail)
-			if !tc.owned {
-				ev.Pid = 0
-			}
-			ev.StepOrdinal = tc.ordinal
-			r := processICMPEnriched(t, false, &icmpEnricher{attr: tc.enriched}, ev)
+			r := processICMP(t, false, tc.hook, tc.ev)
 			if tc.denial {
 				require.Len(t, r.audits, 1)
 				assert.Equal(t, EventProtocolBlocked, r.audits[0].EventType)
-				// Enrichment run before the decision lands on the record.
-				assert.Equal(t, tc.enriched.ContainerID, r.audits[0].ContainerID)
-				assert.Equal(t, tc.enriched.ContainerOrigin, r.audits[0].ContainerOrigin)
-				if tc.enriched.PID != 0 {
-					assert.Equal(t, tc.enriched.PID, r.audits[0].PID)
-				}
-				if s := max(tc.ordinal, tc.enriched.StepOrdinal); s != 0 {
-					assert.Equal(t, s, r.audits[0].StepOrdinal)
-				}
 				assert.Len(t, r.notified, 1)
 				assert.Contains(t, r.log, `level=INFO msg="Protocol blocked"`)
 				assert.NotContains(t, r.log, "inbound traffic")
@@ -277,36 +272,40 @@ func TestProcessEvent_InboundICMPAnswer(t *testing.T) {
 	}
 }
 
-// Once per destination and message at Info, then Debug; a new message or
-// destination gets its own Info line.
+// The first answer to each destination at Info, repeats at Debug, all
+// counted; under audit mode the line says the packet passed.
 func TestProcessEvent_InboundICMPAnswerLoggedOnce(t *testing.T) {
-	unowned := icmpEvent(allQuoted, portUnreachable)
-	unowned.Pid = 0
-	reply := icmpEvent(BpfEventFlagICMP, [16]byte{0})
-	reply.Pid = 0
-	elsewhere := unowned
+	answer := kernelAnswer(allQuoted, portUnreachable)
+	reply := kernelAnswer(BpfEventFlagICMP, [16]byte{0})
+	elsewhere := answer
 	elsewhere.DstIp = ipv4ToUint32("65.109.70.23")
-	r := processICMP(t, false, unowned, unowned, unowned, reply, elsewhere)
-	assert.Equal(t, 3, strings.Count(r.log, `level=INFO msg="ICMP reply to inbound traffic dropped"`))
-	assert.Equal(t, 2, strings.Count(r.log, `level=DEBUG msg="ICMP reply to inbound traffic dropped"`))
+	r := processICMP(t, false, true, answer, answer, answer, reply, elsewhere)
+	assert.Equal(t, 2, strings.Count(r.log, `level=INFO msg="ICMP reply to inbound traffic dropped"`))
+	assert.Equal(t, 3, strings.Count(r.log, `level=DEBUG msg="ICMP reply to inbound traffic dropped"`))
 	assert.Empty(t, r.audits)
+	assert.Equal(t, uint64(5), InboundICMPAnswersDropped())
 
-	// Under audit mode the packet passes; the line says so.
-	r = processICMP(t, true, unowned)
+	r = processICMP(t, true, true, answer)
 	assert.Contains(t, r.log, `msg="ICMP reply to inbound traffic would be dropped (audit mode)"`)
 	assert.Empty(t, r.audits)
 }
 
-// The once-per-destination memory is bounded: past it, Debug only.
+// Past a dozen destinations, one Info line says the rest go to Debug, and
+// they do.
 func TestInboundICMPLogBounded(t *testing.T) {
-	l := newInboundICMPLog(1)
+	l := newInboundICMPLog(inboundICMPAnswerDestinations)
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	d := &ICMPDetail{Name: "echo-reply"}
-	l.report("10.0.0.1", "192.0.2.1", "192.0.2.1", true, d, logger)
-	l.report("10.0.0.1", "192.0.2.2", "192.0.2.2", true, d, logger)
-	assert.Equal(t, 1, strings.Count(buf.String(), "level=INFO"))
-	assert.Equal(t, 1, strings.Count(buf.String(), "level=DEBUG"))
+	d := &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable"}
+	for i := range inboundICMPAnswerDestinations + 5 {
+		dst := fmt.Sprintf("192.0.2.%d", i+1)
+		l.report("10.0.0.1", dst, dst, true, d, logger)
+	}
+	out := buf.String()
+	assert.Equal(t, inboundICMPAnswerDestinations, strings.Count(out, `level=INFO msg="ICMP reply to inbound traffic dropped"`))
+	assert.Equal(t, 1, strings.Count(out, "the rest at Debug"))
+	assert.Equal(t, 5, strings.Count(out, `level=DEBUG msg="ICMP reply to inbound traffic dropped"`))
+	assert.Equal(t, uint64(inboundICMPAnswerDestinations+5), l.total.Load())
 }
 
 // An audit record without the detail serializes as before.
@@ -319,24 +318,16 @@ func TestAuditEventICMPOmitted(t *testing.T) {
 	assert.Contains(t, string(b), `"icmp":{"type":0,"code":0,"name":"echo-reply"}`)
 }
 
-// The decision comes before the event is prepared: an inbound answer costs
-// no reverse lookup, and enrichment runs once for an event it then names.
+// The decision comes before the event is prepared: the kernel's answer
+// costs no reverse lookup.
 func TestProcessEvent_InboundICMPAnswerCostsNoLookup(t *testing.T) {
 	_, res := useScriptedReverseDNS(t, scriptedAnswer{names: []string{"host.example."}})
-	unowned := icmpEvent(allQuoted, portUnreachable)
-	unowned.Pid = 0
-	r := processICMP(t, false, unowned)
+	r := processICMP(t, false, true, kernelAnswer(allQuoted, portUnreachable))
 	assert.Empty(t, r.audits)
 	assert.Empty(t, res.callTimes(), "no reverse lookup for an answer that is not a denial")
 
-	request := icmpEvent(BpfEventFlagICMP, [16]byte{8})
-	request.Pid = 0
+	request := kernelAnswer(BpfEventFlagICMP, [16]byte{8})
 	request.DstIp = ipv4ToUint32("198.51.100.9")
-	processICMP(t, false, request)
+	processICMP(t, false, true, request)
 	assert.Len(t, res.callTimes(), 1, "a denial is still looked up")
-
-	enricher := &icmpEnricher{attr: AuditEvent{ContainerOrigin: true}}
-	r = processICMPEnriched(t, false, enricher, unowned)
-	require.Len(t, r.audits, 1)
-	assert.Equal(t, 1, enricher.calls, "enrichment runs once")
 }

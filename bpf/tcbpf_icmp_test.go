@@ -32,6 +32,7 @@ const (
 	eventFlagICMP            = 0x4
 	eventFlagICMPQuoted      = 0x8
 	eventFlagICMPQuotedPorts = 0x10
+	eventFlagICMPRawSock     = 0x20
 )
 
 // craftICMP is an IPv4 ICMP packet from 192.168.1.100 to dst: an 8-byte ICMP

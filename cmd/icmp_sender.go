@@ -24,6 +24,7 @@ import (
 
 	"github.com/code-cargo/cargowall/bpf"
 	cargowallEbpf "github.com/code-cargo/cargowall/pkg/ebpf"
+	"github.com/code-cargo/cargowall/pkg/events"
 )
 
 // loadSockObjects loads the ICMP-sender hook (bpf/sockbpf.c) onto the tcbpf
@@ -49,13 +50,16 @@ var loadSockObjects = func(tc *bpf.TcBpfObjects, logger *slog.Logger, objs *bpf.
 // packet's event names its process. It is optional: where the kernel won't
 // load or attach the hook, startup goes on exactly as without it, with one
 // Info line, and the TC program and the other hooks are untouched (it is a
-// collection of its own); then no ICMP socket has a pid, and an ICMP
-// packet's type, with any step tag or container, decides whether its drop
-// is a denial (see events.hasOwner). A socket opened before it attached
-// stays unrecorded. The returned func detaches it.
+// collection of its own). Only while it is attached can a process's raw ICMP
+// socket be told from the kernel's own, so only then is the kernel's answer
+// to inbound traffic dropped without a denial
+// (events.SetICMPOwnersRecorded); without it every denied ICMP packet is
+// reported, as before. A socket opened before it attached stays
+// unrecorded. The returned func detaches it and logs how many such answers
+// were dropped.
 func attachICMPSenders(tc *bpf.TcBpfObjects, cgroupPath string, logger *slog.Logger) (detach func()) {
 	const off = "ICMP senders will not be named: ping and raw socket owners are not recorded, " +
-		"so an ICMP reply or error with no step tag or container counts as the kernel's answer to inbound traffic, not a denial"
+		"so every denied ICMP packet is reported as a block, the kernel's answers to inbound traffic included"
 	var objs bpf.SockBpfObjects
 	if err := loadSockObjects(tc, logger, &objs); err != nil {
 		logger.Info(off, "reason", cargowallEbpf.RejectionReason(err))
@@ -71,8 +75,13 @@ func attachICMPSenders(tc *bpf.TcBpfObjects, cgroupPath string, logger *slog.Log
 		logger.Info(off, "reason", err)
 		return func() {}
 	}
+	events.SetICMPOwnersRecorded(true)
 	return func() {
+		events.SetICMPOwnersRecorded(false)
 		_ = l.Close()
 		_ = objs.Close()
+		if n := events.InboundICMPAnswersDropped(); n > 0 {
+			logger.Info("ICMP replies to inbound traffic dropped, not reported as denials", "total", n)
+		}
 	}
 }

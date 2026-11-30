@@ -30,6 +30,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,6 +80,10 @@ type GitHubStep struct {
 type StepEvents struct {
 	Step   GitHubStep
 	Events []events.AuditEvent
+	// icmp lists, per row of Events after deduplicateStepEvents, the ICMP
+	// messages its folded events were (ICMPDetail.Summary), for the row's
+	// label; nil without any.
+	icmp [][]string
 }
 
 func (c *SummaryCmd) Run() error {
@@ -434,7 +439,6 @@ type dedupKey struct {
 	dest      string
 	port      uint16
 	protocol  string
-	icmp      string // a protocol block's ICMP message (ICMPDetail.Summary): one row per message, not per packet
 	eventType events.AuditEventType
 }
 
@@ -454,51 +458,32 @@ func backfillDistinguishingFields(rep, dup *events.AuditEvent) {
 	}
 }
 
-// stepEventKey is an event's row in a step: one per process, reported
-// destination, port, protocol and event type, and with byICMP one per ICMP
-// message besides.
-func stepEventKey(event events.AuditEvent, byICMP bool) dedupKey {
-	key := dedupKey{
-		process: event.Process, dest: event.ReportedDestName(), port: event.DstPort, protocol: event.Protocol,
-		eventType: event.EventType,
-	}
-	if byICMP {
-		key.icmp = event.ICMP.Summary()
-	}
-	return key
-}
-
-// foldForPush folds a step's rows that the API push can't tell apart: the
-// proto carries no ICMP message, so two ICMP messages to one host, two rows
-// in the rendered summary, are one pushed event, as before they were split.
-func foldForPush(stepEvents []events.AuditEvent) []events.AuditEvent {
-	seen := make(map[dedupKey]bool, len(stepEvents))
-	folded := make([]events.AuditEvent, 0, len(stepEvents))
-	for _, e := range stepEvents {
-		if key := stepEventKey(e, false); !seen[key] {
-			seen[key] = true
-			folded = append(folded, e)
-		}
-	}
-	return folded
-}
-
 func deduplicateStepEvents(stepEvents []StepEvents) {
 	for i := range stepEvents {
 		seen := make(map[dedupKey]int) // key -> index into deduped
 		var deduped []events.AuditEvent
+		var icmp [][]string
 		for _, event := range stepEvents[i].Events {
 			// ReportedDestName so distinct presented SNIs denied on one shared
 			// edge IP stay distinct rows instead of collapsing into one.
-			key := stepEventKey(event, true)
-			if idx, exists := seen[key]; exists {
+			key := dedupKey{process: event.Process, dest: event.ReportedDestName(), port: event.DstPort, protocol: event.Protocol, eventType: event.EventType}
+			idx, exists := seen[key]
+			if exists {
 				backfillDistinguishingFields(&deduped[idx], &event)
-				continue
+			} else {
+				idx = len(deduped)
+				seen[key] = idx
+				deduped = append(deduped, event)
+				icmp = append(icmp, nil)
 			}
-			seen[key] = len(deduped)
-			deduped = append(deduped, event)
+			// One row per host and protocol; its label lists the ICMP
+			// messages its events were.
+			if m := event.ICMP.Summary(); m != "" && !slices.Contains(icmp[idx], m) {
+				icmp[idx] = append(icmp[idx], m)
+			}
 		}
 		stepEvents[i].Events = deduped
+		stepEvents[i].icmp = icmp
 	}
 }
 
@@ -605,7 +590,7 @@ func (c *SummaryCmd) pushToApi(stepEvents []StepEvents, steps []GitHubStep, rawE
 				step.CompletedAt = timestamppb.New(se.Step.CompletedAt)
 			}
 
-			for _, e := range foldForPush(se.Events) {
+			for _, e := range se.Events {
 				protoEvent := auditEventToProto(e)
 				step.Events = append(step.Events, protoEvent)
 				allEvents = append(allEvents, e)

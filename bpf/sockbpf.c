@@ -22,12 +22,12 @@
 // loses only the ICMP sender's name: never the TC program or the other
 // hooks.
 //
-// A process's ICMP packet still shows no owner at TC in these cases, and
-// pkg/events then takes a reply or error for the kernel's answer to inbound
-// traffic: a socket opened before the hook attached; an owner evicted from
+// With the hook attached, a raw ICMP socket with no owner is the kernel's
+// own, and pkg/events drops its replies and errors without a denial. A
+// process's raw ICMP socket is still taken for the kernel's when it was
+// opened before the hook attached, or when its owner was evicted from
 // map_sock_pid, an LRU map that later connects and sends refill, with no
-// step tag beside it; and a frame written on an AF_PACKET socket, which
-// passes no inet socket hook but crosses TC egress. The step tag needs
+// step tag beside it. The step tag needs
 // nothing here: stepbpf.c's sock_create hook already tags every socket at
 // birth when step attribution is on.
 
@@ -36,10 +36,9 @@
 
 #include "sock_owner.h"
 
-#define SOCK_DGRAM 2
-#define SOCK_RAW 3
-#define IPPROTO_ICMP 1
+// SOCK_DGRAM, SOCK_RAW and IPPROTO_ICMP come from vmlinux.h; IPPROTO_ICMPV6 is a uapi macro.
 #define IPPROTO_ICMPV6 58
+
 
 SEC("cgroup/sock_create")
 int cw_cg_sock_icmp(struct bpf_sock *ctx)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 )
 
 // icmpLogAttrs are the log attributes for what an ICMP packet was: its type,
@@ -36,83 +37,104 @@ func icmpLogAttrs(d *ICMPDetail) []any {
 	return attrs
 }
 
-// icmpAnswer reports whether a denied ICMP packet's type makes it an answer:
-// a reply or an error, which a host sends in answer to a packet that
-// arrived. Without detail it can't be told, and is not.
-func icmpAnswer(d *ICMPDetail) bool {
-	if d == nil {
+// icmpOwnersRecorded is whether the ping and raw socket hook is attached,
+// so that a raw ICMP socket a process made has its owner recorded and only
+// the kernel's own ICMP socket is ownerless. cmd sets it once the hook
+// attaches (SetICMPOwnersRecorded).
+var icmpOwnersRecorded atomic.Bool
+
+// SetICMPOwnersRecorded says whether the ping and raw socket hook is
+// attached. Without it every denied ICMP packet is reported, as a protocol
+// block: nothing can tell a process's raw ICMP socket from the kernel's.
+func SetICMPOwnersRecorded(on bool) { icmpOwnersRecorded.Store(on) }
+
+// kernelICMPAnswer reports whether a denied ICMP packet is the kernel
+// answering a packet that arrived, which is still dropped, as TCP's RST and
+// SYN-ACK answers to inbound traffic are, but not reported as the job's
+// denial. It is when all of these hold:
+//
+//   - the event says what it was (d), and its type is a reply or an error;
+//   - its socket has the kernel's ICMP socket's shape (an AF_INET raw ICMP
+//     socket, BpfEventFlagICMPRawSock), a fact read from the packet in the
+//     kernel: a forwarded packet has no socket at TC, and a frame written
+//     on an AF_PACKET socket has another family;
+//   - that socket has no owner recorded (no pid, no step tag), and the hook
+//     that records a raw socket's owner at creation is attached
+//     (ownersRecorded), so a process's raw ICMP socket made since has one.
+//
+// Anything else is a protocol block as before: a request, an unreadable
+// type, any packet without the flag, an owned one. Limits, all reported as
+// blocks: a container's own kernel's answers, which reach this host's TC
+// forwarded, with no socket; and a process's raw ICMP socket made before
+// the hook attached, or whose owner the LRU map_sock_pid evicted with no
+// step tag beside it, which is taken for the kernel's.
+func kernelICMPAnswer(d *ICMPDetail, flags uint8, socketless, ownersRecorded bool) bool {
+	if d == nil || !ownersRecorded || !socketless || flags&BpfEventFlagICMPRawSock == 0 {
 		return false
 	}
 	kind := ClassifyICMP(d.Type)
 	return kind == ICMPReply || kind == ICMPError
 }
 
-// hasOwner reports whether anything on the event ties its socket to a
-// process of the job: a pid, a process name, a step tag, or a container
-// from enrichment. A kernel socket has none of them: the kernel's own
-// sockets are never step-tagged and never join a container.
-func hasOwner(a *AuditEvent) bool {
-	return a.PID != 0 || a.Process != "" || a.StepOrdinal != 0 || a.ContainerID != "" || a.ContainerOrigin
-}
+// inboundICMPAnswerDestinations is how many destinations the dropped
+// answers' log names at Info; past that, Debug only.
+const inboundICMPAnswerDestinations = 12
 
-// An ICMP answer (icmpAnswer) whose socket has no owner (hasOwner) is the
-// kernel answering a packet that arrived, not anything the job chose to
-// send. It is still dropped, as TCP's RST and SYN-ACK answers to inbound
-// traffic are, but it is not reported as the job's denial: no audit record,
-// no notification, no late-allow, and no reverse lookup, since it is
-// decided before the event is prepared. A request is a denial whoever sent
-// it, and so is any ICMP packet a job process sent, a reply or error it
-// crafted included, and one whose type couldn't be read.
-//
-// Where the ping and raw socket hook did not load, no ICMP socket has a pid,
-// so a socket's step tag or container is all that tells. And a process's
-// answer goes unreported, taken for the kernel's, whenever its socket shows
-// no owner at TC: a socket made before the hook attached, an owner evicted
-// from the LRU map_sock_pid with no step tag beside it, a frame written on
-// an AF_PACKET socket (which passes no inet socket hook), and a packet
-// forwarded from a container that enrichment can't name. TCP's answers to
-// inbound traffic are judged the same way.
+// inboundICMPAnswers logs the dropped answers to inbound traffic.
+var inboundICMPAnswers = newInboundICMPLog(inboundICMPAnswerDestinations)
 
-// inboundICMPAnswers logs the dropped answers to inbound traffic: once at
-// Info per destination and message per run, then at Debug.
-var inboundICMPAnswers = newInboundICMPLog(4096)
-
-// inboundICMPLog remembers which (destination, message) pairs it has
-// logged at Info, up to max; past that, every new one goes to Debug.
+// inboundICMPLog logs the first answer to each of up to max destinations
+// at Info, says once at Info when the rest go to Debug, and counts them all.
 type inboundICMPLog struct {
-	mu   sync.Mutex
-	seen map[string]struct{}
-	max  int
+	mu        sync.Mutex
+	seen      map[string]struct{}
+	max       int
+	overflown bool
+	total     atomic.Uint64
 }
 
-func newInboundICMPLog(maxEntries int) *inboundICMPLog {
-	return &inboundICMPLog{seen: make(map[string]struct{}), max: maxEntries}
+func newInboundICMPLog(maxDestinations int) *inboundICMPLog {
+	return &inboundICMPLog{seen: make(map[string]struct{}), max: maxDestinations}
 }
+
+// InboundICMPAnswersDropped is how many of the kernel's ICMP answers to
+// inbound traffic were dropped without a denial this run.
+func InboundICMPAnswersDropped() uint64 { return inboundICMPAnswers.total.Load() }
 
 // report logs one dropped answer from src to dst (shown as display), which
 // enforced dropped or, in audit mode, would have.
 func (l *inboundICMPLog) report(src, dst, display string, enforced bool, d *ICMPDetail, logger *slog.Logger) {
-	key := dst + " " + d.Summary()
+	l.total.Add(1)
+	level := slog.LevelDebug
+	overflow := false
 	l.mu.Lock()
-	_, seen := l.seen[key]
-	first := !seen && len(l.seen) < l.max
-	if first {
-		l.seen[key] = struct{}{}
+	if _, seen := l.seen[dst]; !seen {
+		if len(l.seen) < l.max {
+			l.seen[dst] = struct{}{}
+			level = slog.LevelInfo
+		} else if !l.overflown {
+			l.overflown = true
+			overflow = true
+		}
 	}
 	l.mu.Unlock()
 
+	ctx := context.Background()
+	if overflow {
+		logger.Info("ICMP replies to inbound traffic: more destinations than are logged at Info; the rest at Debug",
+			"logged_destinations", l.max)
+	}
+	if !logger.Enabled(ctx, level) {
+		return
+	}
 	msg := "ICMP reply to inbound traffic dropped"
 	if !enforced {
 		msg = "ICMP reply to inbound traffic would be dropped (audit mode)"
-	}
-	level := slog.LevelDebug
-	if first {
-		level = slog.LevelInfo
 	}
 	attrs := append([]any{
 		"src", src, "dst", display, "dst_ip", dst,
 		"kind", ClassifyICMP(d.Type).String(),
 	}, icmpLogAttrs(d)...)
 	attrs = append(attrs, "denial", false)
-	logger.Log(context.Background(), level, msg, attrs...)
+	logger.Log(ctx, level, msg, attrs...)
 }

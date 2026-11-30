@@ -137,15 +137,14 @@ func icmpName(icmpType, code uint8) string {
 
 // Summary is the message as the job summary names it: the name, and for an
 // error the protocol of the packet it answers, such as
-// "port-unreachable, answering UDP". The quoted ports and addresses stay out,
-// so that repeats of one message to one host, whose quoted ports differ,
-// fold into one row; the audit record keeps them. Empty for nil.
+// "port-unreachable answering UDP". The quoted ports and addresses stay out:
+// they differ per packet, and the audit record keeps them. Empty for nil.
 func (d *ICMPDetail) Summary() string {
 	if d == nil {
 		return ""
 	}
 	if d.TriggeredBy != nil {
-		return d.Name + ", answering " + d.TriggeredBy.Protocol
+		return d.Name + " answering " + d.TriggeredBy.Protocol
 	}
 	return d.Name
 }

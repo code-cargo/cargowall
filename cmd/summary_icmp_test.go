@@ -46,41 +46,43 @@ func portUnreachableFrom(port uint16) *events.ICMPDetail {
 func TestSummary_EventDestination_ICMPDetail(t *testing.T) {
 	c := &SummaryCmd{}
 	ts := time.Now()
-	assert.Equal(t, "34.254.26.219 (ICMP port-unreachable, answering UDP)", c.eventDestination(icmpBlock(ts, portUnreachableFrom(41641))))
-	assert.Equal(t, "34.254.26.219 (ICMP echo-request)", c.eventDestination(icmpBlock(ts, &events.ICMPDetail{Type: 8, Name: "echo-request"})))
+	assert.Equal(t, "34.254.26.219 (ICMP: port-unreachable answering UDP)", c.eventDestination(icmpBlock(ts, portUnreachableFrom(41641))))
+	assert.Equal(t, "34.254.26.219 (ICMP: echo-request, port-unreachable answering UDP)",
+		c.eventDestination(icmpBlock(ts, nil), "echo-request", "port-unreachable answering UDP"))
 	assert.Equal(t, "34.254.26.219 (ICMP)", c.eventDestination(icmpBlock(ts, nil)))
 }
 
-// Repeats of one message to one host fold into one row, whatever ports the
-// packets they answer had; a different message to the host is its own row.
+// One row per host and protocol, as before the detail: repeats fold
+// whatever ports the packets they answer had, and the row lists each
+// message its events were, once.
 func TestSummary_DeduplicateICMPMessages(t *testing.T) {
 	ts := time.Now()
 	steps := []StepEvents{{Step: GitHubStep{Name: "build"}, Events: []events.AuditEvent{
+		icmpBlock(ts, &events.ICMPDetail{Type: 8, Name: "echo-request"}),
 		icmpBlock(ts, portUnreachableFrom(41641)),
 		icmpBlock(ts, portUnreachableFrom(52000)),
 		icmpBlock(ts, &events.ICMPDetail{Type: 8, Name: "echo-request"}),
-		icmpBlock(ts, &events.ICMPDetail{Type: 8, Name: "echo-request"}),
 	}}}
 	deduplicateStepEvents(steps)
-	require.Len(t, steps[0].Events, 2)
-	assert.Equal(t, uint16(41641), steps[0].Events[0].ICMP.TriggeredBy.SrcPort)
-	assert.Equal(t, "echo-request", steps[0].Events[1].ICMP.Name)
+	require.Len(t, steps[0].Events, 1)
+	assert.Equal(t, [][]string{{"echo-request", "port-unreachable answering UDP"}}, steps[0].icmp)
 }
 
-// Through the whole summary from an audit log: the message shows on the
-// denied row. (An ICMP answer to inbound traffic writes no audit record at
-// all, so the summary has nothing to count: see pkg/events.)
+// Through the whole summary from an audit log: one row, its messages
+// listed, one protocol block counted.
 func TestSummary_Run_ICMPDetail(t *testing.T) {
 	ts := time.Now()
-	out := runSummary(t, []events.AuditEvent{icmpBlock(ts, portUnreachableFrom(41641)), icmpBlock(ts, portUnreachableFrom(52000))})
-	assert.Contains(t, out, "34.254.26.219 (ICMP port-unreachable, answering UDP)")
-	assert.Equal(t, 1, strings.Count(out, "34.254.26.219 (ICMP port-unreachable, answering UDP)"))
+	out := runSummary(t, []events.AuditEvent{
+		icmpBlock(ts, portUnreachableFrom(41641)),
+		icmpBlock(ts, &events.ICMPDetail{Type: 8, Name: "echo-request"}),
+	})
+	assert.Equal(t, 1, strings.Count(out, "34.254.26.219 (ICMP: port-unreachable answering UDP, echo-request)"), out)
+	assert.Contains(t, out, "| Protocols blocked | 1 |")
 }
 
-// One process denied two ICMP messages to one host: two rows in the rendered
-// summary, one pushed event, since the proto carries no ICMP message and
-// the two would be identical in every field it has.
-func TestPushToApi_FoldsICMPMessages(t *testing.T) {
+// One process denied two ICMP messages to one host: one row in the rendered
+// summary and one pushed event, from the same groups.
+func TestPushToApi_ICMPMessagesOneEvent(t *testing.T) {
 	var got struct {
 		Steps []struct {
 			Events []map[string]any `json:"events"`
@@ -99,7 +101,7 @@ func TestPushToApi_FoldsICMPMessages(t *testing.T) {
 		icmpBlock(ts, &events.ICMPDetail{Type: 8, Name: "echo-request"}),
 	}}}
 	deduplicateStepEvents(steps)
-	require.Len(t, steps[0].Events, 2, "two rows in the summary")
+	require.Len(t, steps[0].Events, 1, "one row in the summary")
 
 	c := &SummaryCmd{ApiUrl: srv.URL, Token: "test-token", JobName: "build"}
 	_, err := c.pushToApi(steps, nil, steps[0].Events)

@@ -75,6 +75,9 @@
 #define EVENT_FLAG_ICMP       0x4  // ICMPv4 block: icmp_detail.type and .code are set (src_ip6, below)
 #define EVENT_FLAG_ICMP_QUOTED 0x8 // ...and the packet an ICMP error quotes: its protocol and addresses
 #define EVENT_FLAG_ICMP_QUOTED_PORTS 0x10 // ...and that packet's TCP or UDP ports
+#define EVENT_FLAG_ICMP_RAW_SOCK 0x20 // the packet's socket is an AF_INET raw ICMP socket, the kernel's own ICMP socket's shape
+
+#define CW_AF_INET 2
 
 // ICMP error types, the ones that quote the packet they answer (RFC 792):
 // destination unreachable, source quench, redirect, time exceeded,
@@ -353,6 +356,25 @@ static __always_inline int icmp_is_error(__u8 type) {
            type == ICMP_TIME_EXCEEDED || type == ICMP_PARAMETERPROB;
 }
 
+// Helper: EVENT_FLAG_ICMP_RAW_SOCK when the packet's socket is a full
+// AF_INET socket of type SOCK_RAW and protocol IPPROTO_ICMP, the shape of
+// the kernel's own ICMP socket, which sends its replies and errors; else 0.
+// A process's raw ICMP socket has the same shape, which is why userspace
+// also asks whether the socket has an owner. A forwarded packet has no
+// socket here, and a frame written on an AF_PACKET socket has one of
+// another family.
+static __always_inline __u8 icmp_raw_sock(struct __sk_buff *skb) {
+    struct bpf_sock *sk = skb->sk;
+    if (!sk)
+        return 0;
+    sk = bpf_sk_fullsock(sk);
+    if (!sk)
+        return 0;
+    if (sk->family != CW_AF_INET || sk->type != SOCK_RAW || sk->protocol != IPPROTO_ICMP)
+        return 0;
+    return EVENT_FLAG_ICMP_RAW_SOCK;
+}
+
 // Helper: read what a denied ICMPv4 packet was into d, returning the
 // EVENT_FLAG_ICMP* bits for what was read (0: nothing). Only ever called
 // on the denied path, after the verdict, so a read that fails changes
@@ -518,6 +540,7 @@ static __always_inline int handle_ipv4(struct __sk_buff *skb, __u32 l3_offset) {
             struct icmp_detail d;
             __builtin_memset(&d, 0, sizeof(d));
             __u8 detail = is_non_first_fragment ? 0 : read_icmp_detail(skb, l3_offset + ip_hlen, &d);
+            detail |= icmp_raw_sock(skb);
             submit_event_v4_icmp(skb, src_ip, dst_ip, 0, ip_proto, ip_proto, 0, tier | detail, &d);
         } else if (is_tcp_midstream) {
             // Mid-stream TCP drop: an established connection killed because

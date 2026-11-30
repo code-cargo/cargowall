@@ -81,11 +81,13 @@ const RedirectTable = "cargowall"
 // priority the order would hang on which table registered first, which
 // the kernel resolves newest first. The input guard filters at
 // NF_IP_PRI_FILTER; a drop anywhere is a drop, so its order is moot.
-// rawoutput has to run ahead of conntrack (NF_IP_PRI_CONNTRACK, -200),
-// where a flow's zone is read. It runs one behind raw (NF_IP_PRI_RAW), so
-// that it sees what a host's notrack there left untracked, and leaves it so.
+// rawoutput has to run ahead of conntrack (NF_IP_PRI_CONNTRACK), where a
+// flow's zone is read. It runs last ahead of it, so that it sees whatever a
+// host's own chains decided for the packet first, at raw (NF_IP_PRI_RAW,
+// -300) or anywhere after: a notrack, which it leaves standing, or a zone of
+// the host's own, which stands by itself.
 const (
-	rawPriority    = -300 + 1
+	rawPriority    = -200 - 1
 	natPriority    = -100 - 1
 	filterPriority = 0
 )
@@ -182,8 +184,12 @@ func HostIPv6() bool {
 // is not asked. With a zone the two kinds never find each other's entries,
 // so each query gets the rule written for it. A packet the host has left
 // untracked is passed over (ctTracked): setting a zone would track it, and
-// with no entry it has none to share. The chain is left out (ownZone nil)
-// on a kernel that refuses the statement.
+// with no entry it has none to share. One the host has already put in a
+// zone of its own keeps that zone, since the statement does nothing to it:
+// there the proxy's own queries share whatever the host's zone holds, as
+// they did before this chain existed. The mark is matched first, since the
+// chain sees every packet the machine sends and almost none carries it. The
+// chain is left out (ownZone nil) on a kernel that refuses the statement.
 //
 // input, a filter hook: an inbound sport-53 packet off loopback must not
 // CREATE a flow. A reply racing the conntrack flush would re-create it
@@ -270,7 +276,7 @@ func redirectChains(ipv6 bool, container containerListeners, ownZone []expr.Any)
 		chains = append(chains, redirectChain{
 			name: "rawoutput", kind: "filter", hook: unix.NF_INET_LOCAL_OUT, priority: rawPriority,
 			rules: udpAndTCP(func(proto []expr.Any) []expr.Any {
-				return slices.Concat(proto, port(dstPort, 53), markIs(DNSProxyFWMark), ctTracked(), ownZone)
+				return slices.Concat(markIs(DNSProxyFWMark), proto, port(dstPort, 53), ctTracked(), ownZone)
 			}),
 		})
 	}
@@ -507,10 +513,15 @@ func (r *DNSRedirect) installOwned(fam tableFamily, ipv6 bool, container contain
 			"if cargowall dies without tearing it down, it stays until the next run replaces it", "refusal", refused)
 	}
 	if r.zoneRefused = zoneRefused; zoneRefused != nil {
-		r.logger.Warn("The kernel refused a conntrack zone for the DNS proxy's own queries (it needs "+
-			"CONFIG_NF_CONNTRACK_ZONES), so they share conntrack entries with the DNS the redirect sends to the "+
-			"proxy: a query sent from an address and port the other kind used moments before takes that one's "+
-			"path instead of its own", "refusal", zoneRefused)
+		// Only EOPNOTSUPP says what is missing. Anything else, a probe that
+		// could not be sent or answered included, is reported as it is.
+		hint := ""
+		if errors.Is(zoneRefused, unix.EOPNOTSUPP) {
+			hint = " (the kernel is built without CONFIG_NF_CONNTRACK_ZONES)"
+		}
+		r.logger.Warn("No conntrack zone for the DNS proxy's own queries"+hint+", so they share conntrack entries "+
+			"with the DNS the redirect sends to the proxy: a query sent from an address and port the other kind "+
+			"used moments before takes that one's path instead of its own", "refusal", zoneRefused)
 	}
 	return conn, owned, nil
 }
@@ -525,10 +536,12 @@ const probeTable = RedirectTable + "-probe"
 // the table, so nothing is ever in place whatever the answer. It runs on a
 // socket of its own, since a refused batch leaves answers queued. A kernel
 // that cannot be asked, for want of the family or of nf_tables, refuses
-// here as it then refuses the install.
+// here as it then refuses the install. A question that could not be sent or
+// answered counts as a refusal too: the caller goes on without what it
+// asked about, and reports the error as it is.
 func statementRefused(fam tableFamily, exprs []expr.Any) error {
 	create, errCreate := newTableMsg(fam, probeTable, 0)
-	rule, errRule := chainMsgs(fam, probeTable, redirectChain{name: "probe", rules: [][]expr.Any{exprs}})
+	rule, errRule := chainMsgs(fam, probeTable, redirectChain{name: "probe", hookless: true, rules: [][]expr.Any{exprs}})
 	del, errDel := delTableMsg(fam, probeTable)
 	if err := errors.Join(errCreate, errRule, errDel); err != nil {
 		return err

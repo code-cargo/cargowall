@@ -170,9 +170,12 @@ func TestDNSRedirect_OwnQueriesTCP(t *testing.T) {
 }
 
 // TestDNSRedirect_OwnQueriesUntracked: DNS the host has left untracked stays
-// untracked. Setting a zone tracks a packet, even one a notrack ahead of it
-// exempted, so the zone rules pass those over: the proxy's own query still
-// leaves for its resolver, and conntrack holds no flow for it.
+// untracked, wherever ahead of conntrack its notrack runs: at raw, or as
+// here between raw and conntrack. Setting a zone tracks a packet, even one a
+// notrack ahead of it exempted, and a notrack does nothing to a packet that
+// already has a zone, so the zone rules run last and pass those over: the
+// proxy's own query still leaves for its resolver, and conntrack holds no
+// flow for it.
 func TestDNSRedirect_OwnQueriesUntracked(t *testing.T) {
 	enterNetns(t)
 	wire := addTun(t, "cw0", net.IPv4(10, 53, 0, 1))
@@ -183,7 +186,7 @@ func TestDNSRedirect_OwnQueriesUntracked(t *testing.T) {
 	table := host.AddTable(&nftables.Table{Family: nftables.TableFamilyIPv4, Name: "host"})
 	raw := host.AddChain(&nftables.Chain{
 		Name: "raw", Table: table, Type: nftables.ChainTypeFilter,
-		Hooknum: nftables.ChainHookOutput, Priority: nftables.ChainPriorityRaw,
+		Hooknum: nftables.ChainHookOutput, Priority: nftables.ChainPriorityRef(-250),
 	})
 	host.AddRule(&nftables.Rule{Table: table, Chain: raw, Exprs: []expr.Any{&expr.Notrack{}}})
 	require.NoError(t, host.Flush())
@@ -222,7 +225,7 @@ func TestDNSRedirect_OwnZoneRefused(t *testing.T) {
 	require.Equal(t, map[string]int{"inet output": 10, "inet input": 2}, redirectRules(t))
 	require.Empty(t, tableRules(t, probeTable), "asking the kernel about the zone must leave nothing in place")
 	require.Contains(t, logged.String(), "level=WARN")
-	require.Contains(t, logged.String(), "CONFIG_NF_CONNTRACK_ZONES")
+	require.Contains(t, logged.String(), "built without CONFIG_NF_CONNTRACK_ZONES")
 	require.Contains(t, logged.String(), "own_queries_zone=false")
 
 	query(t, "10.53.0.2:53", "redirected", false)

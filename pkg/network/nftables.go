@@ -187,15 +187,19 @@ func iifnamePrefix(op expr.CmpOp, prefix string) []expr.Any {
 	}
 }
 
-func ctStateNew() []expr.Any {
+func ctStateNew() []expr.Any { return ctState(expr.CtStateBitNEW, expr.CmpOpNeq) }
+
+// ctState matches a packet by one bit of its conntrack state: set for
+// CmpOpNeq, clear for CmpOpEq.
+func ctState(bit uint32, op expr.CmpOp) []expr.Any {
 	zero := binaryutil.NativeEndian.PutUint32(0)
 	return []expr.Any{
 		&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
 		&expr.Bitwise{
 			SourceRegister: 1, DestRegister: 1, Len: 4,
-			Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitNEW), Xor: zero,
+			Mask: binaryutil.NativeEndian.PutUint32(bit), Xor: zero,
 		},
-		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: zero},
+		&expr.Cmp{Op: op, Register: 1, Data: zero},
 	}
 }
 
@@ -223,17 +227,7 @@ func verdict(kind expr.VerdictKind) []expr.Any {
 // ctTracked matches a packet nothing has left untracked: one a notrack
 // ahead of this rule exempted from conntrack fails it. Ahead of conntrack a
 // packet has no entry yet, which is not the same state.
-func ctTracked() []expr.Any {
-	zero := binaryutil.NativeEndian.PutUint32(0)
-	return []expr.Any{
-		&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
-		&expr.Bitwise{
-			SourceRegister: 1, DestRegister: 1, Len: 4,
-			Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitUNTRACKED), Xor: zero,
-		},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: zero},
-	}
-}
+func ctTracked() []expr.Any { return ctState(expr.CtStateBitUNTRACKED, expr.CmpOpEq) }
 
 // ctOriginalZone puts the flow a packet starts in conntrack zone zone, in
 // its original direction alone (nft's "ct original zone set"): the packet
@@ -242,7 +236,8 @@ func ctTracked() []expr.Any {
 // still find that entry by its reply tuple. It takes effect only in a chain
 // that runs ahead of conntrack, and there it tracks even a packet a notrack
 // had exempted, so a rule that must leave those alone matches ctTracked
-// first. key is NFT_CT_ZONE; a test passes one the kernel refuses, to stand
+// first. On a packet an earlier chain has already given a zone it does
+// nothing: that zone stands. key is NFT_CT_ZONE; a test passes one the kernel refuses, to stand
 // in for a kernel built without conntrack zones.
 func ctOriginalZone(key expr.CtKey, zone uint16) []expr.Any {
 	return []expr.Any{
@@ -289,11 +284,13 @@ func marshalExpr(fam tableFamily, e expr.Any) ([]byte, error) {
 }
 
 // redirectChain is one chain of a table, the redirect's or a guard's, and
-// its rules, in order: a base chain, or with no kind a regular one, which no
-// hook runs.
+// its rules, in order: a base chain, or when hookless a regular one, which
+// no hook runs. Only a chain that says so is hookless: a base chain missing
+// its kind is refused by the kernel, not installed where nothing runs it.
 type redirectChain struct {
 	name     string
-	kind     string // nft chain type: "nat" or "filter"; "" for a regular chain
+	hookless bool   // a regular chain: kind, hook and priority unused
+	kind     string // nft chain type: "nat" or "filter"
 	hook     uint32 // NF_INET_*
 	priority int32
 	rules    [][]expr.Any
@@ -336,7 +333,7 @@ func chainMsgs(fam tableFamily, table string, c redirectChain) ([]netlink.Messag
 	chain, err := nftMsg(fam, unix.NFT_MSG_NEWCHAIN, netlink.Create, func(ae *netlink.AttributeEncoder) {
 		ae.String(unix.NFTA_CHAIN_TABLE, table)
 		ae.String(unix.NFTA_CHAIN_NAME, c.name)
-		if c.kind == "" {
+		if c.hookless {
 			return
 		}
 		ae.Nested(unix.NFTA_CHAIN_HOOK, func(hook *netlink.AttributeEncoder) error {

@@ -760,11 +760,11 @@ func redirectRules(t *testing.T) map[string]int {
 }
 
 // tableRules counts the rules of the tables named table per family and
-// chain ("ip6 input"). google/nftables lists the chains, rather than the
-// code that wrote them, and the kernel's own dump of each chain's rules is
-// counted undecoded: the library cannot read a ct statement's direction
-// back (it expects four bytes where the kernel writes one), which the
-// redirect's rawoutput rules carry.
+// chain ("ip6 input"), read back by google/nftables rather than by the code
+// that wrote them, rules decoded. All but the redirect's rawoutput: the
+// library cannot read a ct statement's direction back (it expects four
+// bytes where the kernel writes one), so that chain's rules are counted
+// from the kernel's own dump, undecoded.
 func tableRules(t *testing.T, table string) map[string]int {
 	t.Helper()
 	conn, err := nftables.New()
@@ -780,7 +780,13 @@ func tableRules(t *testing.T, table string) map[string]int {
 			if c.Table.Name != table {
 				continue
 			}
-			out[name+" "+c.Name] = countRules(t, tableFamily(family), table, c.Name)
+			if c.Name == "rawoutput" {
+				out[name+" "+c.Name] = countRules(t, tableFamily(family), table, c.Name)
+				continue
+			}
+			rules, err := conn.GetRules(c.Table, c)
+			require.NoError(t, err)
+			out[name+" "+c.Name] = len(rules)
 		}
 	}
 	return out

@@ -285,12 +285,12 @@ func TestRedirectChains_Order(t *testing.T) {
 
 // With a zone for the proxy's own queries the table gains rawoutput, last,
 // so the other chains stand as they do without it: a filter chain on
-// locally generated packets that runs ahead of conntrack and behind raw,
-// whose two rules, UDP and TCP, match the proxy's marked port-53 queries
-// that nothing has left untracked, and nothing else, read no address (so
-// they hold for IPv6 as they are), and put the flow in the zone in its
-// original direction. Encoded, the statement carries that direction as the
-// one byte the kernel reads, and no other statement is encoded here.
+// locally generated packets that runs last ahead of conntrack, whose two
+// rules, UDP and TCP, match the proxy's marked port-53 queries that nothing
+// has left untracked, and nothing else, read no address (so they hold for
+// IPv6 as they are), match the mark first, and put the flow in the zone in
+// its original direction. Encoded, the statement carries that direction as
+// the one byte the kernel reads, and no other statement is encoded here.
 func TestRedirectChains_OwnZone(t *testing.T) {
 	ownZone := ctOriginalZone(expr.CtKeyZONE, DNSProxyCtZone)
 	both := containerListeners{v4: net.IP(ContainerDNSIPv4.AsSlice()), v6: net.IP(ContainerDNSIPv6.AsSlice())}
@@ -306,12 +306,12 @@ func TestRedirectChains_OwnZone(t *testing.T) {
 		require.Equal(t, "rawoutput", raw.name)
 		require.Equal(t, "filter", raw.kind)
 		require.EqualValues(t, unix.NF_INET_LOCAL_OUT, raw.hook)
-		require.Less(t, raw.priority, int32(-200), "the zone is read by conntrack, at -200")
-		require.Greater(t, raw.priority, int32(-300), "a host's own notrack at raw must run first, to be seen")
+		require.EqualValues(t, -201, raw.priority,
+			"last ahead of conntrack (-200), so a host's own notrack or zone anywhere before it is seen")
 		require.Len(t, raw.rules, 2, "one rule for UDP and one for TCP")
 		for i, proto := range []byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
 			rule := raw.rules[i]
-			want := slices.Concat(l4proto(proto), port(dstPort, 53), markIs(DNSProxyFWMark), ctTracked(), ownZone)
+			want := slices.Concat(markIs(DNSProxyFWMark), l4proto(proto), port(dstPort, 53), ctTracked(), ownZone)
 			require.Equal(t, want, rule, "ipv6 %v rule %d", ipv6, i)
 		}
 	}

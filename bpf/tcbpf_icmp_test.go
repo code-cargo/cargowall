@@ -29,10 +29,14 @@ import (
 
 // The EVENT_FLAG_ICMP* bits (tcbpf.c).
 const (
-	eventFlagICMP            = 0x4
-	eventFlagICMPQuoted      = 0x8
-	eventFlagICMPQuotedPorts = 0x10
-	eventFlagICMPRawSock     = 0x20
+	eventFlagICMP        = 0x4
+	eventFlagICMPRawSock = 0x8
+)
+
+// The icmp_detail.quoted bits (ICMP_QUOTED* in tcbpf.c).
+const (
+	quotedAddrs = 0x1               // protocol and addresses
+	quotedAll   = quotedAddrs | 0x2 // and ports
 )
 
 // craftICMP is an IPv4 ICMP packet from 192.168.1.100 to dst: an 8-byte ICMP
@@ -70,14 +74,14 @@ func ports(sport, dport uint16) []byte {
 
 // icmpDetail is struct icmp_detail as it rides in an event's src_ip6.
 type icmpDetail struct {
-	Type, Code, QuotedProto  uint8
-	QuotedSrc, QuotedDst     string
-	QuotedSport, QuotedDport uint16
+	Type, Code, QuotedProto, Quoted uint8
+	QuotedSrc, QuotedDst            string
+	QuotedSport, QuotedDport        uint16
 }
 
 func decodeICMPDetail(b [16]byte) icmpDetail {
 	return icmpDetail{
-		Type: b[0], Code: b[1], QuotedProto: b[2],
+		Type: b[0], Code: b[1], QuotedProto: b[2], Quoted: b[3],
 		QuotedSrc:   net.IP(b[4:8]).String(),
 		QuotedDst:   net.IP(b[8:12]).String(),
 		QuotedSport: binary.BigEndian.Uint16(b[12:14]),
@@ -115,33 +119,33 @@ func TestTcEgressICMPDetail(t *testing.T) {
 		},
 		{
 			"port unreachable quoting UDP", craftICMP(remote, 3, 3, udpQuote, 0),
-			eventFlagICMP | eventFlagICMPQuoted | eventFlagICMPQuotedPorts,
-			icmpDetail{3, 3, unix.IPPROTO_UDP, remote, local, 41641, 5353},
+			eventFlagICMP,
+			icmpDetail{3, 3, unix.IPPROTO_UDP, quotedAll, remote, local, 41641, 5353},
 		},
 		{
 			"port unreachable quoting TCP", craftICMP(remote, 3, 3, quoted(unix.IPPROTO_TCP, remote, local, 5, 0, ports(443, 50000)), 0),
-			eventFlagICMP | eventFlagICMPQuoted | eventFlagICMPQuotedPorts,
-			icmpDetail{3, 3, unix.IPPROTO_TCP, remote, local, 443, 50000},
+			eventFlagICMP,
+			icmpDetail{3, 3, unix.IPPROTO_TCP, quotedAll, remote, local, 443, 50000},
 		},
 		{
 			"quoted header with options", craftICMP(remote, 11, 0, quoted(unix.IPPROTO_UDP, remote, local, 7, 0, ports(33434, 33435)), 0),
-			eventFlagICMP | eventFlagICMPQuoted | eventFlagICMPQuotedPorts,
-			icmpDetail{11, 0, unix.IPPROTO_UDP, remote, local, 33434, 33435},
+			eventFlagICMP,
+			icmpDetail{11, 0, unix.IPPROTO_UDP, quotedAll, remote, local, 33434, 33435},
 		},
 		{
 			"quoted non-first fragment: no ports", craftICMP(remote, 3, 3, quoted(unix.IPPROTO_UDP, remote, local, 5, 0x0010, ports(1, 2)), 0),
-			eventFlagICMP | eventFlagICMPQuoted,
-			icmpDetail{3, 3, unix.IPPROTO_UDP, remote, local, 0, 0},
+			eventFlagICMP,
+			icmpDetail{3, 3, unix.IPPROTO_UDP, quotedAddrs, remote, local, 0, 0},
 		},
 		{
 			"quoted ICMP: no ports", craftICMP(remote, 3, 1, quoted(ipprotoICMP, remote, local, 5, 0, ports(0x0800, 0)), 0),
-			eventFlagICMP | eventFlagICMPQuoted,
-			icmpDetail{3, 1, ipprotoICMP, remote, local, 0, 0},
+			eventFlagICMP,
+			icmpDetail{3, 1, ipprotoICMP, quotedAddrs, remote, local, 0, 0},
 		},
 		{
 			"quote cut before the ports", craftICMP(remote, 3, 3, quoted(unix.IPPROTO_UDP, remote, local, 5, 0, nil), 0),
-			eventFlagICMP | eventFlagICMPQuoted,
-			icmpDetail{3, 3, unix.IPPROTO_UDP, remote, local, 0, 0},
+			eventFlagICMP,
+			icmpDetail{3, 3, unix.IPPROTO_UDP, quotedAddrs, remote, local, 0, 0},
 		},
 		{
 			"quote not IPv4: type and code only", craftICMP(remote, 3, 3, append([]byte{0x65}, make([]byte, 27)...), 0),
@@ -211,7 +215,7 @@ func TestICMPDetailLayout(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint32(16), st.Size, "icmp_detail fills src_ip6")
 	want := map[string]uint32{
-		"type": 0, "code": 1, "quoted_proto": 2, "pad": 3,
+		"type": 0, "code": 1, "quoted_proto": 2, "quoted": 3,
 		"quoted_saddr": 4, "quoted_daddr": 8, "quoted_sport": 12, "quoted_dport": 14,
 	}
 	require.Len(t, st.Members, len(want))

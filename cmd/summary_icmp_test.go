@@ -46,9 +46,9 @@ func portUnreachableFrom(port uint16) *events.ICMPDetail {
 func TestSummary_EventDestination_ICMPDetail(t *testing.T) {
 	c := &SummaryCmd{}
 	ts := time.Now()
-	assert.Equal(t, "34.254.26.219 (ICMP: port-unreachable answering UDP)", c.eventDestination(icmpBlock(ts, portUnreachableFrom(41641))))
-	assert.Equal(t, "34.254.26.219 (ICMP: echo-request, port-unreachable answering UDP)",
-		c.eventDestination(icmpBlock(ts, nil), "echo-request", "port-unreachable answering UDP"))
+	row := icmpBlock(ts, portUnreachableFrom(41641))
+	row.ICMPMessages = []string{"echo-request", "port-unreachable answering UDP"}
+	assert.Equal(t, "34.254.26.219 (ICMP: echo-request, port-unreachable answering UDP)", c.eventDestination(row))
 	assert.Equal(t, "34.254.26.219 (ICMP)", c.eventDestination(icmpBlock(ts, nil)))
 }
 
@@ -65,7 +65,7 @@ func TestSummary_DeduplicateICMPMessages(t *testing.T) {
 	}}}
 	deduplicateStepEvents(steps)
 	require.Len(t, steps[0].Events, 1)
-	assert.Equal(t, [][]string{{"echo-request", "port-unreachable answering UDP"}}, steps[0].icmp)
+	assert.Equal(t, []string{"echo-request", "port-unreachable answering UDP"}, steps[0].Events[0].ICMPMessages)
 }
 
 // Through the whole summary from an audit log: one row, its messages

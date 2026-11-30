@@ -80,10 +80,6 @@ type GitHubStep struct {
 type StepEvents struct {
 	Step   GitHubStep
 	Events []events.AuditEvent
-	// icmp lists, per row of Events after deduplicateStepEvents, the ICMP
-	// messages its folded events were (ICMPDetail.Summary), for the row's
-	// label; nil without any.
-	icmp [][]string
 }
 
 func (c *SummaryCmd) Run() error {
@@ -462,7 +458,6 @@ func deduplicateStepEvents(stepEvents []StepEvents) {
 	for i := range stepEvents {
 		seen := make(map[dedupKey]int) // key -> index into deduped
 		var deduped []events.AuditEvent
-		var icmp [][]string
 		for _, event := range stepEvents[i].Events {
 			// ReportedDestName so distinct presented SNIs denied on one shared
 			// edge IP stay distinct rows instead of collapsing into one.
@@ -473,17 +468,17 @@ func deduplicateStepEvents(stepEvents []StepEvents) {
 			} else {
 				idx = len(deduped)
 				seen[key] = idx
+				event.ICMPMessages = nil
 				deduped = append(deduped, event)
-				icmp = append(icmp, nil)
 			}
 			// One row per host and protocol; its label lists the ICMP
 			// messages its events were.
-			if m := event.ICMP.Summary(); m != "" && !slices.Contains(icmp[idx], m) {
-				icmp[idx] = append(icmp[idx], m)
+			row := &deduped[idx]
+			if m := event.ICMP.Summary(); m != "" && !slices.Contains(row.ICMPMessages, m) {
+				row.ICMPMessages = append(row.ICMPMessages, m)
 			}
 		}
 		stepEvents[i].Events = deduped
-		stepEvents[i].icmp = icmp
 	}
 }
 

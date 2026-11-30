@@ -120,10 +120,15 @@ const BpfEventFlagStepTier = 0x2
 // EVENT_FLAG_ICMP* in tcbpf.c; the detail rides in SrcIp6, which an IPv4
 // event leaves unused (see icmpDetailFromEvent).
 const (
-	BpfEventFlagICMP            = 0x4  // ICMP type and code are set
-	BpfEventFlagICMPQuoted      = 0x8  // the packet an ICMP error quotes: protocol and addresses
-	BpfEventFlagICMPQuotedPorts = 0x10 // that packet's TCP or UDP ports
-	BpfEventFlagICMPRawSock     = 0x20 // its socket is an AF_INET raw ICMP socket, the kernel's own ICMP socket's shape
+	BpfEventFlagICMP        = 0x4 // struct icmp_detail is in SrcIp6
+	BpfEventFlagICMPRawSock = 0x8 // its socket is an AF_INET raw ICMP socket, the kernel's own ICMP socket's shape
+)
+
+// icmp_detail.quoted bits (ICMP_QUOTED* in tcbpf.c): which of the quoted
+// packet's fields were read.
+const (
+	icmpQuoted      = 0x1 // its protocol and addresses
+	icmpQuotedPorts = 0x2 // its TCP or UDP ports
 )
 
 // BpfBlockedEvent matches the struct in tcbpf.c
@@ -187,22 +192,22 @@ func (e *BpfBlockedEvent) IsProtocolBlock() bool {
 
 // icmpDetailFromEvent decodes the ICMP detail cw_tc_egress wrote into an
 // IPv4 protocol block's SrcIp6 (struct icmp_detail in tcbpf.c: type, code,
-// quoted protocol, pad, quoted source and destination address, quoted
-// source and destination port, all in network byte order). Nil when the
-// event carries none.
+// quoted protocol, the quoted bits, quoted source and destination address,
+// quoted source and destination port, all in network byte order). Nil when
+// the event carries none.
 func icmpDetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
 	if e.IpVersion == 6 || e.IpProto != 1 || e.Flags&BpfEventFlagICMP == 0 {
 		return nil
 	}
 	b := e.SrcIp6
 	d := &ICMPDetail{Type: b[0], Code: b[1], Name: icmpName(b[0], b[1])}
-	if e.Flags&BpfEventFlagICMPQuoted != 0 {
+	if b[3]&icmpQuoted != 0 {
 		q := &ICMPQuotedPacket{
 			Protocol: getProtocolName(b[2]),
 			SrcIP:    netip.AddrFrom4([4]byte(b[4:8])).String(),
 			DstIP:    netip.AddrFrom4([4]byte(b[8:12])).String(),
 		}
-		if e.Flags&BpfEventFlagICMPQuotedPorts != 0 {
+		if b[3]&icmpQuotedPorts != 0 {
 			q.SrcPort = binary.BigEndian.Uint16(b[12:14])
 			q.DstPort = binary.BigEndian.Uint16(b[14:16])
 		}
@@ -258,12 +263,13 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 	var icmp *ICMPDetail
 	if event.Allowed == 0 && event.IsProtocolBlock() {
 		icmp = icmpDetailFromEvent(event)
-		if kernelICMPAnswer(icmp, event.Flags, socketless, icmpOwnersRecorded.Load()) {
-			display := configMgr.LookupHostnameByIP(dstIP)
-			if display == "" {
-				display = dstIP
-			}
-			inboundICMPAnswers.report(srcIP, dstIP, display, !configMgr.IsAuditMode(), icmp, logger)
+		if kernelICMPAnswer(icmp, event.Flags, socketless, icmpOwnersComplete.Load(), !configMgr.IsAuditMode()) {
+			inboundICMPAnswers.report(srcIP, dstIP, func() string {
+				if name := configMgr.LookupHostnameByIP(dstIP); name != "" {
+					return name
+				}
+				return dstIP
+			}, icmp, logger)
 			return
 		}
 	}

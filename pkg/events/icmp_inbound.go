@@ -37,16 +37,17 @@ func icmpLogAttrs(d *ICMPDetail) []any {
 	return attrs
 }
 
-// icmpOwnersRecorded is whether the ping and raw socket hook is attached,
-// so that a raw ICMP socket a process made has its owner recorded and only
-// the kernel's own ICMP socket is ownerless. cmd sets it once the hook
-// attaches (SetICMPOwnersRecorded).
-var icmpOwnersRecorded atomic.Bool
+// icmpOwnersComplete is whether every raw ICMP socket a process of this
+// network namespace makes has its owner recorded: the ping and raw socket
+// hook is attached, at a point that sees every socket that can send through
+// this TC hook. cmd sets it (SetICMPOwnersComplete).
+var icmpOwnersComplete atomic.Bool
 
-// SetICMPOwnersRecorded says whether the ping and raw socket hook is
-// attached. Without it every denied ICMP packet is reported, as a protocol
-// block: nothing can tell a process's raw ICMP socket from the kernel's.
-func SetICMPOwnersRecorded(on bool) { icmpOwnersRecorded.Store(on) }
+// SetICMPOwnersComplete says whether every raw ICMP socket that can send
+// through this TC hook has its owner recorded. Without it every denied ICMP
+// packet is reported, as a protocol block: nothing can tell a process's raw
+// ICMP socket from the kernel's.
+func SetICMPOwnersComplete(on bool) { icmpOwnersComplete.Store(on) }
 
 // kernelICMPAnswer reports whether a denied ICMP packet is the kernel
 // answering a packet that arrived, which is still dropped, as TCP's RST and
@@ -58,18 +59,30 @@ func SetICMPOwnersRecorded(on bool) { icmpOwnersRecorded.Store(on) }
 //     socket, BpfEventFlagICMPRawSock), a fact read from the packet in the
 //     kernel: a forwarded packet has no socket at TC, and a frame written
 //     on an AF_PACKET socket has another family;
-//   - that socket has no owner recorded (no pid, no step tag), and the hook
-//     that records a raw socket's owner at creation is attached
-//     (ownersRecorded), so a process's raw ICMP socket made since has one.
+//   - that socket has no owner recorded (no pid, no step tag), where every
+//     raw ICMP socket a process could send it on would have one
+//     (ownersComplete);
+//   - the datapath dropped it (enforced). Under an auditing policy it
+//     passed, and stays a would-block with its detail: the decision is the
+//     owner's "still dropped, not reported as a denial", and reaches no
+//     packet that was not dropped.
 //
 // Anything else is a protocol block as before: a request, an unreadable
-// type, any packet without the flag, an owned one. Limits, all reported as
-// blocks: a container's own kernel's answers, which reach this host's TC
-// forwarded, with no socket; and a process's raw ICMP socket made before
-// the hook attached, or whose owner the LRU map_sock_pid evicted with no
-// step tag beside it, which is taken for the kernel's.
-func kernelICMPAnswer(d *ICMPDetail, flags uint8, socketless, ownersRecorded bool) bool {
-	if d == nil || !ownersRecorded || !socketless || flags&BpfEventFlagICMPRawSock == 0 {
+// type, any packet without the flag, an owned one. Limits:
+//
+//   - Reported as blocks: a container's own kernel's answers, which reach
+//     this host's TC forwarded, with no socket; and a non-first fragment of
+//     the kernel's answer, whose type can't be read.
+//   - Taken for the kernel's and dropped unreported: a process's raw ICMP
+//     socket made before the hook attached, or whose owner the LRU
+//     map_sock_pid evicted with no step tag beside it, an eviction the
+//     sender can bring about by opening and connecting sockets; and the
+//     host's own answer to a packet whose source address a sender forged
+//     (a container has CAP_NET_RAW by default), which carries bytes that
+//     sender chose to the forged address. Under enforcement each of these
+//     is still dropped; only its report is lost.
+func kernelICMPAnswer(d *ICMPDetail, flags uint8, socketless, ownersComplete, enforced bool) bool {
+	if d == nil || !enforced || !ownersComplete || !socketless || flags&BpfEventFlagICMPRawSock == 0 {
 		return false
 	}
 	kind := ClassifyICMP(d.Type)
@@ -101,9 +114,9 @@ func newInboundICMPLog(maxDestinations int) *inboundICMPLog {
 // inbound traffic were dropped without a denial this run.
 func InboundICMPAnswersDropped() uint64 { return inboundICMPAnswers.total.Load() }
 
-// report logs one dropped answer from src to dst (shown as display), which
-// enforced dropped or, in audit mode, would have.
-func (l *inboundICMPLog) report(src, dst, display string, enforced bool, d *ICMPDetail, logger *slog.Logger) {
+// report logs one dropped answer from src to dst, whose display name
+// display resolves only for a line that is written.
+func (l *inboundICMPLog) report(src, dst string, display func() string, d *ICMPDetail, logger *slog.Logger) {
 	l.total.Add(1)
 	level := slog.LevelDebug
 	overflow := false
@@ -127,14 +140,10 @@ func (l *inboundICMPLog) report(src, dst, display string, enforced bool, d *ICMP
 	if !logger.Enabled(ctx, level) {
 		return
 	}
-	msg := "ICMP reply to inbound traffic dropped"
-	if !enforced {
-		msg = "ICMP reply to inbound traffic would be dropped (audit mode)"
-	}
 	attrs := append([]any{
-		"src", src, "dst", display, "dst_ip", dst,
+		"src", src, "dst", display(), "dst_ip", dst,
 		"kind", ClassifyICMP(d.Type).String(),
 	}, icmpLogAttrs(d)...)
 	attrs = append(attrs, "denial", false)
-	logger.Log(ctx, level, msg, attrs...)
+	logger.Log(ctx, level, "ICMP reply to inbound traffic dropped", attrs...)
 }

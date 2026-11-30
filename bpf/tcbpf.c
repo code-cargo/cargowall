@@ -72,10 +72,12 @@
 // Event flags (blocked_event.flags bit field)
 #define EVENT_FLAG_MIDSTREAM 0x1  // non-SYN TCP drop: established connection killed mid-stream
 #define EVENT_FLAG_STEP_TIER 0x2  // the job's rules decided nothing, and the socket's step's own were asked
-#define EVENT_FLAG_ICMP       0x4  // ICMPv4 block: icmp_detail.type and .code are set (src_ip6, below)
-#define EVENT_FLAG_ICMP_QUOTED 0x8 // ...and the packet an ICMP error quotes: its protocol and addresses
-#define EVENT_FLAG_ICMP_QUOTED_PORTS 0x10 // ...and that packet's TCP or UDP ports
-#define EVENT_FLAG_ICMP_RAW_SOCK 0x20 // the packet's socket is an AF_INET raw ICMP socket, the kernel's own ICMP socket's shape
+#define EVENT_FLAG_ICMP          0x4 // ICMPv4 block: struct icmp_detail is in src_ip6 (below)
+#define EVENT_FLAG_ICMP_RAW_SOCK 0x8 // the packet's socket is an AF_INET raw ICMP socket, the kernel's own ICMP socket's shape
+
+// icmp_detail.quoted bits: which of the quoted packet's fields were read.
+#define ICMP_QUOTED       0x1 // its protocol and addresses
+#define ICMP_QUOTED_PORTS 0x2 // its TCP or UDP ports
 
 #define CW_AF_INET 2
 
@@ -111,8 +113,9 @@ struct blocked_event {
 const struct blocked_event *btf_anchor_blocked_event __attribute__((unused));
 
 // What a denied ICMPv4 packet was. An IPv4 event leaves src_ip6 unused, so
-// the detail rides there, present as EVENT_FLAG_ICMP* say: the flags, not
-// the bytes, tell an echo reply (type 0, code 0) from no detail. The quoted
+// the detail rides there, present when EVENT_FLAG_ICMP says: the flag, not
+// the bytes, tells an echo reply (type 0, code 0) from no detail, and
+// quoted says which of the quoted packet's fields were read. The quoted
 // packet is the one an ICMP error answers, copied from inside it as it was:
 // on this host's egress, a packet the host received, so its source is the
 // remote side and its destination this host. Addresses and ports stay in
@@ -121,7 +124,7 @@ struct icmp_detail {
     __u8 type;
     __u8 code;
     __u8 quoted_proto;
-    __u8 pad;
+    __u8 quoted;        // ICMP_QUOTED* bits
     __u32 quoted_saddr;
     __u32 quoted_daddr;
     __u16 quoted_sport;
@@ -403,14 +406,16 @@ static __always_inline __u8 read_icmp_detail(struct __sk_buff *skb, __u32 l4_off
     d->quoted_proto = q.protocol;
     d->quoted_saddr = q.saddr;
     d->quoted_daddr = q.daddr;
+    d->quoted = ICMP_QUOTED;
     if ((q.protocol != IPPROTO_TCP && q.protocol != IPPROTO_UDP) || (bpf_ntohs(q.frag_off) & 0x1FFF) != 0)
-        return EVENT_FLAG_ICMP | EVENT_FLAG_ICMP_QUOTED;
+        return EVENT_FLAG_ICMP;
     __u16 ports[2];
     if (bpf_skb_load_bytes(skb, q_offset + q_hlen, ports, sizeof(ports)) < 0)
-        return EVENT_FLAG_ICMP | EVENT_FLAG_ICMP_QUOTED;
+        return EVENT_FLAG_ICMP;
     d->quoted_sport = ports[0];
     d->quoted_dport = ports[1];
-    return EVENT_FLAG_ICMP | EVENT_FLAG_ICMP_QUOTED | EVENT_FLAG_ICMP_QUOTED_PORTS;
+    d->quoted |= ICMP_QUOTED_PORTS;
+    return EVENT_FLAG_ICMP;
 }
 
 // Helper: check if nexthdr is an IPv6 extension header

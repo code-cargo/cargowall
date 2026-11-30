@@ -238,12 +238,8 @@ func (c *SummaryCmd) generateSummary(d summaryData) {
 
 		entries := make(map[entryKey]*summaryEntry)
 		var sorted []*summaryEntry
-		for i, event := range se.Events {
-			var icmp []string
-			if i < len(se.icmp) {
-				icmp = se.icmp[i]
-			}
-			dest := c.eventDestination(event, icmp...)
+		for _, event := range se.Events {
+			dest := c.eventDestination(event)
 			key := entryKey{dest: dest, eventType: event.EventType, process: event.Process, stepOrdinal: event.StepOrdinal}
 			if _, ok := entries[key]; !ok {
 				e := &summaryEntry{
@@ -304,21 +300,14 @@ func (c *SummaryCmd) generateSummary(d summaryData) {
 	}
 }
 
-// eventDestination is a row's destination as the summary shows it. icmp is
-// the ICMP messages the row's events were (deduplicateStepEvents); without
-// them, the row's own event's.
-func (c *SummaryCmd) eventDestination(event events.AuditEvent, icmp ...string) string {
+// eventDestination is a row's destination as the summary shows it.
+func (c *SummaryCmd) eventDestination(event events.AuditEvent) string {
 	// Protocol blocks (ICMP, GRE, etc.) show as "hostname (PROTOCOL)" or "IP (PROTOCOL)",
-	// an ICMP one with the messages the kernel read:
-	// "IP (ICMP: echo-request, port-unreachable answering UDP)".
+	// an ICMP one with the messages its folded events were
+	// (deduplicateStepEvents): "IP (ICMP: echo-request, port-unreachable answering UDP)".
 	if event.EventType == events.EventProtocolBlocked {
-		if len(icmp) == 0 {
-			if m := event.ICMP.Summary(); m != "" {
-				icmp = []string{m}
-			}
-		}
-		if len(icmp) > 0 {
-			return fmt.Sprintf("%s (%s: %s)", event.ReportedDestName(), event.Protocol, strings.Join(icmp, ", "))
+		if len(event.ICMPMessages) > 0 {
+			return fmt.Sprintf("%s (%s: %s)", event.ReportedDestName(), event.Protocol, strings.Join(event.ICMPMessages, ", "))
 		}
 		return fmt.Sprintf("%s (%s)", event.ReportedDestName(), event.Protocol)
 	}

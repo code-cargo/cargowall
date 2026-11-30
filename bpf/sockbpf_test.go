@@ -17,13 +17,8 @@
 package bpf
 
 import (
-	"errors"
-	"fmt"
 	"log/slog"
-	"net/netip"
 	"os"
-	"os/exec"
-	"runtime"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -32,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/code-cargo/cargowall/internal/testenv"
 	"github.com/code-cargo/cargowall/pkg/tc"
 )
 
@@ -77,6 +73,9 @@ func TestSockICMPOwner(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { events.Close() })
 	enterStepNetns(t, ns)
+	// A new network namespace allows ping sockets to no group ("1 0");
+	// open them to root's here. /proc/sys/net is the opening thread's.
+	require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/ping_group_range", []byte("0 0"), 0o644))
 
 	before, beforeCookie, err := socketCookie(t, unix.AF_INET, unix.SOCK_RAW, unix.IPPROTO_ICMP)
 	require.NoError(t, err)
@@ -110,11 +109,12 @@ func TestSockICMPOwner(t *testing.T) {
 	_, rawUDPCookie, err := socketCookie(t, unix.AF_INET, unix.SOCK_RAW, unix.IPPROTO_UDP)
 	require.NoError(t, err)
 	require.Equal(t, self, owner(rawUDPCookie), "any raw socket's owner")
-	if _, pingCookie, err := socketCookie(t, unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_ICMP); err == nil {
-		require.Equal(t, self, owner(pingCookie), "a ping socket's owner")
-	} else {
-		require.True(t, errors.Is(err, unix.EACCES), "ping socket: %v", err) // outside net.ipv4.ping_group_range
-	}
+	_, pingCookie, err := socketCookie(t, unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_ICMP)
+	require.NoError(t, err)
+	require.Equal(t, self, owner(pingCookie), "a ping socket's owner")
+	_, ping6Cookie, err := socketCookie(t, unix.AF_INET6, unix.SOCK_DGRAM, unix.IPPROTO_ICMPV6)
+	require.NoError(t, err)
+	require.Zero(t, owner(ping6Cookie), "an ICMPv6 ping socket is left out: ICMPv6 makes no event")
 	_, udpCookie, err := socketCookie(t, unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_UDP)
 	require.NoError(t, err)
 	require.Zero(t, owner(udpCookie), "a UDP socket is the sendmsg hook's")
@@ -145,12 +145,15 @@ func TestSockICMPOwner(t *testing.T) {
 	evt = readOneEvent(t, events)
 	require.Equal(t, uint8(8), evt.SrcIp6[0], "echo request")
 	require.Zero(t, evt.Flags&eventFlagICMPRawSock, "an IPPROTO_RAW socket is not the kernel's ICMP socket's shape")
-	if ping, _, err := socketCookie(t, unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_ICMP); err == nil {
-		require.NoError(t, unix.Sendto(ping, echo, 0, dst))
-		evt = readOneEvent(t, events)
-		require.Zero(t, evt.Flags&eventFlagICMPRawSock, "a ping socket is not the kernel's ICMP socket's shape")
-		require.Equal(t, self, evt.Pid)
+	ping, _, err := socketCookie(t, unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_ICMP)
+	require.NoError(t, err)
+	// The drop comes back to a ping socket as ENOBUFS; the event is what counts.
+	if err := unix.Sendto(ping, echo, 0, dst); err != nil {
+		require.ErrorIs(t, err, unix.ENOBUFS)
 	}
+	evt = readOneEvent(t, events)
+	require.Zero(t, evt.Flags&eventFlagICMPRawSock, "a ping socket is not the kernel's ICMP socket's shape")
+	require.Equal(t, self, evt.Pid)
 }
 
 // sockbpf loads on tcbpf's maps whatever size they were loaded at: with step
@@ -167,71 +170,6 @@ func TestSockMapsFromShrunkTc(t *testing.T) {
 	t.Cleanup(func() { tcObjs.Close() })
 	sock := loadSockObjectsSharing(t, &tcObjs)
 	require.NotNil(t, sock.CwCgSockIcmp)
-}
-
-// newVethPair makes two named network namespaces joined by a veth pair:
-// vA at 10.98.0.1/24 in the first, vB at 10.98.0.2/24 in the second. It
-// skips where the kernel has no veth (vimto's ci-kernels).
-func newVethPair(t *testing.T) (a, b string) {
-	t.Helper()
-	if _, err := exec.LookPath("ip"); err != nil {
-		t.Skip("needs iproute2's ip")
-	}
-	a, b = fmt.Sprintf("cwicmpa-%d", os.Getpid()), fmt.Sprintf("cwicmpb-%d", os.Getpid())
-	for _, ns := range []string{a, b} {
-		_ = exec.Command("ip", "netns", "del", ns).Run()
-		out, err := exec.Command("ip", "netns", "add", ns).CombinedOutput()
-		require.NoError(t, err, "%s", out)
-		t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns).Run() })
-	}
-	if out, err := exec.Command("ip", "-n", a, "link", "add", "vA", "type", "veth", "peer", "name", "vB", "netns", b).CombinedOutput(); err != nil {
-		t.Skipf("no veth here: %s", out)
-	}
-	for _, args := range [][]string{
-		{"-n", a, "addr", "add", "10.98.0.1/24", "dev", "vA"},
-		{"-n", b, "addr", "add", "10.98.0.2/24", "dev", "vB"},
-		{"-n", a, "link", "set", "vA", "up"},
-		{"-n", b, "link", "set", "vB", "up"},
-		{"-n", a, "link", "set", "lo", "up"},
-		{"-n", b, "link", "set", "lo", "up"},
-	} {
-		out, err := exec.Command("ip", args...).CombinedOutput()
-		require.NoError(t, err, "ip %v: %s", args, out)
-	}
-	return a, b
-}
-
-// udpSocketIn opens a UDP socket bound to bind:port inside the named network
-// namespace, on a thread that enters it and then dies with it.
-func udpSocketIn(t *testing.T, ns, bind string, port int) int {
-	t.Helper()
-	type result struct {
-		fd  int
-		err error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		runtime.LockOSThread() // never unlocked: the thread exits in the namespace's stead
-		f, err := os.Open("/run/netns/" + ns)
-		if err != nil {
-			ch <- result{-1, err}
-			return
-		}
-		defer f.Close()
-		if err := unix.Setns(int(f.Fd()), unix.CLONE_NEWNET); err != nil {
-			ch <- result{-1, err}
-			return
-		}
-		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-		if err == nil {
-			err = unix.Bind(fd, &unix.SockaddrInet4{Port: port, Addr: netip.MustParseAddr(bind).As4()})
-		}
-		ch <- result{fd, err}
-	}()
-	r := <-ch
-	require.NoError(t, r.err)
-	t.Cleanup(func() { unix.Close(r.fd) })
-	return r.fd
 }
 
 // The real case: a datagram arrives for a closed port and the kernel answers
@@ -253,12 +191,12 @@ func TestKernelICMPAnswerFlag(t *testing.T) {
 	}
 	t.Cleanup(func() { l.Close() })
 
-	nsA, nsB := newVethPair(t)
-	remote := udpSocketIn(t, nsB, "10.98.0.2", 41641)
+	nsA, nsB := testenv.VethPair(t, "cwicmp")
+	remote := testenv.UDPSocketIn(t, nsB, "10.98.0.2", 41641)
 	events, err := ringbuf.NewReader(tcObjs.MapEvents)
 	require.NoError(t, err)
 	t.Cleanup(func() { events.Close() })
-	enterStepNetns(t, nsA)
+	testenv.EnterNetns(t, nsA)
 	tcLink, err := tc.AttachEgress("vA", tcObjs.CwTcEgress, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(func() { tcLink.Close() })
@@ -267,8 +205,8 @@ func TestKernelICMPAnswerFlag(t *testing.T) {
 	require.NoError(t, unix.Sendto(remote, []byte("probe"), 0, &unix.SockaddrInet4{Port: 33333, Addr: [4]byte{10, 98, 0, 1}}))
 	evt := readOneEvent(t, events)
 	require.Equal(t, uint8(ipprotoICMP), evt.IpProto)
-	require.Equal(t, uint8(eventFlagICMP|eventFlagICMPQuoted|eventFlagICMPQuotedPorts|eventFlagICMPRawSock), evt.Flags&^0x2)
-	require.Equal(t, icmpDetail{3, 3, unix.IPPROTO_UDP, "10.98.0.2", "10.98.0.1", 41641, 33333}, decodeICMPDetail(evt.SrcIp6))
+	require.Equal(t, uint8(eventFlagICMP|eventFlagICMPRawSock), evt.Flags&^0x2)
+	require.Equal(t, icmpDetail{3, 3, unix.IPPROTO_UDP, quotedAll, "10.98.0.2", "10.98.0.1", 41641, 33333}, decodeICMPDetail(evt.SrcIp6))
 	require.Zero(t, evt.Pid, "the kernel's socket has no owner")
 	require.Zero(t, evt.StepOrdinal)
 

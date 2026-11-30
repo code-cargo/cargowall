@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/code-cargo/cargowall/bpf"
+	"github.com/code-cargo/cargowall/pkg/podenv"
 )
 
 // A kernel that refuses the ping and raw socket hook costs only the ICMP
@@ -42,7 +43,7 @@ func TestAttachICMPSenders_Refused(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	var tc bpf.TcBpfObjects
-	detach := attachICMPSenders(&tc, "/nonexistent", logger)
+	detach := attachICMPSenders(&tc, podenv.Shape{}, logger)
 	detach()
 
 	out := buf.String()

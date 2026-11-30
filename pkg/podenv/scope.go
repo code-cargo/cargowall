@@ -342,6 +342,27 @@ func (s Shape) readsRuntime(egressHook bool) bool {
 		s.attachPointRefusal() == nil && s.partialRefusal() == nil
 }
 
+// RootSeesEverySocket says why a cgroup program at CgroupRoot may not see
+// every socket that can send through this network namespace's interfaces,
+// or nil when it does: only the machine's root holds every cgroup, so every
+// process that shares our network namespace (a sibling container in a pod,
+// a daemon's container on its host network). A private cgroup namespace
+// roots /sys/fs/cgroup at our own cgroup, and a tree that is not ours is
+// someone else's; either leaves such a process's sockets unseen. Unlike
+// HookScopeOrPending, which decides which sockets a hook may judge, this
+// asks only whether one recording every socket it sees misses any.
+func (s Shape) RootSeesEverySocket() error {
+	switch s.CgroupNS {
+	case CgroupNSHost:
+		return s.attachPointRefusal()
+	case CgroupNSPrivate:
+		return fmt.Errorf("a private cgroup namespace roots %s at this process's own cgroup, so a process "+
+			"sharing its network namespace from another cgroup is not seen", CgroupRoot)
+	default:
+		return fmt.Errorf("cgroup namespace unknown (%s)", s.CgroupNSReason)
+	}
+}
+
 // machineFirewall reports whether the hook would attach at the machine's
 // root in the host pid namespace: a runner VM, where it judges every socket
 // and reads neither the daemon nor the kernel's socket cgroups. Detect

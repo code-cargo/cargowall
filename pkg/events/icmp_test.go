@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -53,9 +54,10 @@ func icmpEvent(flags uint8, detail [16]byte) BpfBlockedEvent {
 
 // portUnreachable is type 3 code 3 answering UDP 34.254.26.219:41641 ->
 // 10.1.0.118:5353, in icmp_detail's layout.
-var portUnreachable = [16]byte{3, 3, unix.IPPROTO_UDP, 0, 34, 254, 26, 219, 10, 1, 0, 118, 0xa2, 0xa9, 0x14, 0xe9}
+var portUnreachable = [16]byte{3, 3, unix.IPPROTO_UDP, icmpQuoted | icmpQuotedPorts, 34, 254, 26, 219, 10, 1, 0, 118, 0xa2, 0xa9, 0x14, 0xe9}
 
-const allQuoted = BpfEventFlagICMP | BpfEventFlagICMPQuoted | BpfEventFlagICMPQuotedPorts
+// allQuoted is an event with detail: what of the quote was read is in the detail's own bits.
+const allQuoted = BpfEventFlagICMP
 
 func TestICMPDetailFromEvent(t *testing.T) {
 	t.Run("an error with the packet it answers", func(t *testing.T) {
@@ -65,7 +67,9 @@ func TestICMPDetailFromEvent(t *testing.T) {
 		}}, icmpDetailFromEvent(&ev))
 	})
 	t.Run("a quoted packet without ports", func(t *testing.T) {
-		ev := icmpEvent(BpfEventFlagICMP|BpfEventFlagICMPQuoted, portUnreachable)
+		addrsOnly := portUnreachable
+		addrsOnly[3] = icmpQuoted
+		ev := icmpEvent(BpfEventFlagICMP, addrsOnly)
 		q := icmpDetailFromEvent(&ev).TriggeredBy
 		require.NotNil(t, q)
 		assert.Zero(t, q.SrcPort)
@@ -90,10 +94,10 @@ func TestICMPDetailFromEvent(t *testing.T) {
 
 func TestBpfEventICMPFlagsMatchTcSource(t *testing.T) {
 	assertFlagsMatchTcSource(t, map[string]uint64{
-		"EVENT_FLAG_ICMP":              BpfEventFlagICMP,
-		"EVENT_FLAG_ICMP_QUOTED":       BpfEventFlagICMPQuoted,
-		"EVENT_FLAG_ICMP_QUOTED_PORTS": BpfEventFlagICMPQuotedPorts,
-		"EVENT_FLAG_ICMP_RAW_SOCK":     BpfEventFlagICMPRawSock,
+		"EVENT_FLAG_ICMP":          BpfEventFlagICMP,
+		"ICMP_QUOTED":              icmpQuoted,
+		"ICMP_QUOTED_PORTS":        icmpQuotedPorts,
+		"EVENT_FLAG_ICMP_RAW_SOCK": BpfEventFlagICMPRawSock,
 	})
 }
 
@@ -164,8 +168,8 @@ type icmpRun struct {
 // and raw socket hook attached or not.
 func processICMP(t *testing.T, audit, hook bool, evs ...BpfBlockedEvent) icmpRun {
 	t.Helper()
-	SetICMPOwnersRecorded(hook)
-	t.Cleanup(func() { SetICMPOwnersRecorded(false) })
+	SetICMPOwnersComplete(hook)
+	t.Cleanup(func() { SetICMPOwnersComplete(false) })
 	saved := inboundICMPAnswers
 	inboundICMPAnswers = newInboundICMPLog(inboundICMPAnswerDestinations)
 	t.Cleanup(func() { inboundICMPAnswers = saved })
@@ -227,7 +231,7 @@ func kernelAnswer(flags uint8, detail [16]byte) BpfBlockedEvent {
 func TestProcessEvent_InboundICMPAnswer(t *testing.T) {
 	echoRequest := [16]byte{8}
 	echoReply := [16]byte{0}
-	timeExceeded := [16]byte{11, 0, unix.IPPROTO_UDP, 0, 34, 254, 26, 219, 10, 1, 0, 118}
+	timeExceeded := [16]byte{11, 0, unix.IPPROTO_UDP, icmpQuoted, 34, 254, 26, 219, 10, 1, 0, 118}
 	routerAdvert := [16]byte{9}
 	stepTagged := kernelAnswer(allQuoted, portUnreachable)
 	stepTagged.StepOrdinal = 7
@@ -238,28 +242,40 @@ func TestProcessEvent_InboundICMPAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		ev     BpfBlockedEvent
-		hook   bool
+		hook   bool // every raw ICMP socket's owner recorded
+		audit  bool // an auditing policy: the packet passed
 		denial bool
 	}{
-		{"the kernel's port unreachable", kernelAnswer(allQuoted, portUnreachable), true, false},
-		{"the kernel's echo reply", kernelAnswer(BpfEventFlagICMP, echoReply), true, false},
-		{"the kernel's time exceeded", kernelAnswer(BpfEventFlagICMP|BpfEventFlagICMPQuoted, timeExceeded), true, false},
-		{"hook absent: reported", kernelAnswer(allQuoted, portUnreachable), false, true},
-		{"no raw-socket flag (a forwarded packet, a container's own kernel's answer, AF_PACKET)", forwarded, true, true},
-		{"raw ICMP socket with an owner", owned, true, true},
-		{"raw ICMP socket with a step tag", stepTagged, true, true},
-		{"echo request on the kernel's socket shape", kernelAnswer(BpfEventFlagICMP, echoRequest), true, true},
-		{"unclassified type", kernelAnswer(BpfEventFlagICMP, routerAdvert), true, true},
-		{"no detail", kernelAnswer(0, [16]byte{}), true, true},
+		{"the kernel's port unreachable", kernelAnswer(allQuoted, portUnreachable), true, false, false},
+		{"the kernel's echo reply", kernelAnswer(BpfEventFlagICMP, echoReply), true, false, false},
+		{"the kernel's time exceeded", kernelAnswer(BpfEventFlagICMP, timeExceeded), true, false, false},
+		{"owners incomplete (no hook, or a scoped shape): reported", kernelAnswer(allQuoted, portUnreachable), false, false, true},
+		{"audit mode: the kernel's port unreachable passed, a would-block", kernelAnswer(allQuoted, portUnreachable), true, true, true},
+		{"audit mode: the kernel's echo reply passed, a would-block", kernelAnswer(BpfEventFlagICMP, echoReply), true, true, true},
+		{"no raw-socket flag (a forwarded packet, a container's own kernel's answer, AF_PACKET)", forwarded, true, false, true},
+		{"raw ICMP socket with an owner", owned, true, false, true},
+		{"raw ICMP socket with a step tag", stepTagged, true, false, true},
+		{"echo request on the kernel's socket shape", kernelAnswer(BpfEventFlagICMP, echoRequest), true, false, true},
+		{"unclassified type", kernelAnswer(BpfEventFlagICMP, routerAdvert), true, false, true},
+		{"no detail (a non-first fragment of the kernel's answer)", kernelAnswer(0, [16]byte{}), true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := processICMP(t, false, tc.hook, tc.ev)
+			r := processICMP(t, tc.audit, tc.hook, tc.ev)
 			if tc.denial {
 				require.Len(t, r.audits, 1)
 				assert.Equal(t, EventProtocolBlocked, r.audits[0].EventType)
+				assert.NotContains(t, r.log, "inbound traffic")
+				if tc.audit {
+					assert.True(t, r.audits[0].WouldDeny, "a would-block")
+					assert.False(t, r.audits[0].Blocked)
+					assert.Empty(t, r.notified, "an audit-mode denial notifies no one")
+					assert.Contains(t, r.log, `level=INFO msg="Protocol would be blocked (audit mode)"`)
+					assert.Equal(t, uint8(tc.ev.SrcIp6[0]), r.audits[0].ICMP.Type, "with its detail")
+					return
+				}
+				assert.True(t, r.audits[0].Blocked)
 				assert.Len(t, r.notified, 1)
 				assert.Contains(t, r.log, `level=INFO msg="Protocol blocked"`)
-				assert.NotContains(t, r.log, "inbound traffic")
 				return
 			}
 			assert.Empty(t, r.audits, "no audit record")
@@ -273,7 +289,7 @@ func TestProcessEvent_InboundICMPAnswer(t *testing.T) {
 }
 
 // The first answer to each destination at Info, repeats at Debug, all
-// counted; under audit mode the line says the packet passed.
+// counted.
 func TestProcessEvent_InboundICMPAnswerLoggedOnce(t *testing.T) {
 	answer := kernelAnswer(allQuoted, portUnreachable)
 	reply := kernelAnswer(BpfEventFlagICMP, [16]byte{0})
@@ -284,10 +300,6 @@ func TestProcessEvent_InboundICMPAnswerLoggedOnce(t *testing.T) {
 	assert.Equal(t, 3, strings.Count(r.log, `level=DEBUG msg="ICMP reply to inbound traffic dropped"`))
 	assert.Empty(t, r.audits)
 	assert.Equal(t, uint64(5), InboundICMPAnswersDropped())
-
-	r = processICMP(t, true, true, answer)
-	assert.Contains(t, r.log, `msg="ICMP reply to inbound traffic would be dropped (audit mode)"`)
-	assert.Empty(t, r.audits)
 }
 
 // Past a dozen destinations, one Info line says the rest go to Debug, and
@@ -299,13 +311,29 @@ func TestInboundICMPLogBounded(t *testing.T) {
 	d := &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable"}
 	for i := range inboundICMPAnswerDestinations + 5 {
 		dst := fmt.Sprintf("192.0.2.%d", i+1)
-		l.report("10.0.0.1", dst, dst, true, d, logger)
+		l.report("10.0.0.1", dst, func() string { return dst }, d, logger)
 	}
 	out := buf.String()
 	assert.Equal(t, inboundICMPAnswerDestinations, strings.Count(out, `level=INFO msg="ICMP reply to inbound traffic dropped"`))
 	assert.Equal(t, 1, strings.Count(out, "the rest at Debug"))
 	assert.Equal(t, 5, strings.Count(out, `level=DEBUG msg="ICMP reply to inbound traffic dropped"`))
 	assert.Equal(t, uint64(inboundICMPAnswerDestinations+5), l.total.Load())
+}
+
+// The display name is resolved only for a line that is written: with the
+// logger at Info, never for the repeats and the overflow, which go to Debug.
+func TestInboundICMPLogResolvesOnlyWhenLogging(t *testing.T) {
+	l := newInboundICMPLog(inboundICMPAnswerDestinations)
+	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	resolved := 0
+	name := func() string { resolved++; return "x" }
+	d := &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable"}
+	for range 3 {
+		for i := range inboundICMPAnswerDestinations + 5 {
+			l.report("10.0.0.1", fmt.Sprintf("192.0.2.%d", i+1), name, d, logger)
+		}
+	}
+	assert.Equal(t, inboundICMPAnswerDestinations, resolved)
 }
 
 // An audit record without the detail serializes as before.

@@ -517,7 +517,7 @@ func startCargoWall(cmd *StartCmd, hooks *StartHooks, teardowns *teardownList) e
 			defer l.Close()
 		}
 	}
-	defer attachICMPSenders(&objs, podenv.CgroupRoot, logger)() // ping and raw socket owners, optional
+	defer attachICMPSenders(&objs, shape, logger)() // ping and raw socket owners, optional
 
 	// Step attribution: tag processes/sockets with the workflow step that
 	// created them so audit events carry a causal step ordinal. Not an

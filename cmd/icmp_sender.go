@@ -25,6 +25,7 @@ import (
 	"github.com/code-cargo/cargowall/bpf"
 	cargowallEbpf "github.com/code-cargo/cargowall/pkg/ebpf"
 	"github.com/code-cargo/cargowall/pkg/events"
+	"github.com/code-cargo/cargowall/pkg/podenv"
 )
 
 // loadSockObjects loads the ICMP-sender hook (bpf/sockbpf.c) onto the tcbpf
@@ -50,14 +51,15 @@ var loadSockObjects = func(tc *bpf.TcBpfObjects, logger *slog.Logger, objs *bpf.
 // packet's event names its process. It is optional: where the kernel won't
 // load or attach the hook, startup goes on exactly as without it, with one
 // Info line, and the TC program and the other hooks are untouched (it is a
-// collection of its own). Only while it is attached can a process's raw ICMP
-// socket be told from the kernel's own, so only then is the kernel's answer
-// to inbound traffic dropped without a denial
-// (events.SetICMPOwnersRecorded); without it every denied ICMP packet is
-// reported, as before. A socket opened before it attached stays
-// unrecorded. The returned func detaches it and logs how many such answers
-// were dropped.
-func attachICMPSenders(tc *bpf.TcBpfObjects, cgroupPath string, logger *slog.Logger) (detach func()) {
+// collection of its own). Only where the hook sees every socket that can
+// send through this TC hook (shape.RootSeesEverySocket) can a process's raw
+// ICMP socket be told from the kernel's own, so only there is the kernel's
+// answer to inbound traffic dropped without a denial
+// (events.SetICMPOwnersComplete); elsewhere owners are still recorded, and
+// every denied ICMP packet is reported, as before. A socket opened before it
+// attached stays unrecorded. The returned func detaches it and logs how many
+// such answers were dropped.
+func attachICMPSenders(tc *bpf.TcBpfObjects, shape podenv.Shape, logger *slog.Logger) (detach func()) {
 	const off = "ICMP senders will not be named: ping and raw socket owners are not recorded, " +
 		"so every denied ICMP packet is reported as a block, the kernel's answers to inbound traffic included"
 	var objs bpf.SockBpfObjects
@@ -66,7 +68,7 @@ func attachICMPSenders(tc *bpf.TcBpfObjects, cgroupPath string, logger *slog.Log
 		return func() {}
 	}
 	l, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    cgroupPath,
+		Path:    podenv.CgroupRoot,
 		Attach:  ebpf.AttachCGroupInetSockCreate,
 		Program: objs.CwCgSockIcmp,
 	})
@@ -75,9 +77,15 @@ func attachICMPSenders(tc *bpf.TcBpfObjects, cgroupPath string, logger *slog.Log
 		logger.Info(off, "reason", err)
 		return func() {}
 	}
-	events.SetICMPOwnersRecorded(true)
+	if why := shape.RootSeesEverySocket(); why != nil {
+		logger.Info("ICMP senders are named, but every denied ICMP packet is reported as a block, the kernel's "+
+			"answers to inbound traffic included: the hook may not see every socket that sends through this interface",
+			"reason", why)
+	} else {
+		events.SetICMPOwnersComplete(true)
+	}
 	return func() {
-		events.SetICMPOwnersRecorded(false)
+		events.SetICMPOwnersComplete(false)
 		_ = l.Close()
 		_ = objs.Close()
 		if n := events.InboundICMPAnswersDropped(); n > 0 {

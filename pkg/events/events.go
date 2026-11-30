@@ -258,8 +258,8 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 	// set was attributed normally and must not be second-guessed.
 	socketless := event.Pid == 0 && event.StepOrdinal == 0
 
-	// The run's posture, read once: the demotion and the record agree on
-	// whether the datapath dropped this packet.
+	// The run's posture, read once: the record, or for an unreported ICMP
+	// answer its log line, says whether the datapath dropped this packet.
 	audit := configMgr.IsAuditMode()
 	// What may be the kernel's ICMP answer to inbound traffic, which is not
 	// a denial (ICMPAnswers.kernelAnswer), is decided after enrichment and
@@ -269,7 +269,7 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 	answer := false
 	if event.IsProtocolBlock() {
 		icmp = icmpDetailFromEvent(event)
-		answer = icmpAnswers.kernelAnswer(icmp, event.Flags, socketless, !audit)
+		answer = icmpAnswers.kernelAnswer(icmp, event.Flags, socketless)
 	}
 
 	// The base-audit → resolve → late-allow sequence is shared with the
@@ -299,7 +299,7 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 					return name
 				}
 				return dstIP
-			}, icmp, logger)
+			}, !audit, icmp, logger)
 			return
 		}
 		lateAllowed, matchedRule = resolveOutcome(&out, configMgr, fw, l7, denial, event.IpProto, event.StepOrdinal, logger)

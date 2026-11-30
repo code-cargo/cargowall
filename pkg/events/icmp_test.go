@@ -273,8 +273,9 @@ func TestProcessEvent_InboundICMPAnswer(t *testing.T) {
 		{"the kernel's echo reply", kernelAnswer(BpfEventFlagICMP, echoReply), true, false, false},
 		{"the kernel's time exceeded", kernelAnswer(BpfEventFlagICMP, timeExceeded), true, false, false},
 		{"owners incomplete (no hook, or a scoped shape): reported", kernelAnswer(allQuoted, portUnreachable), false, false, true},
-		{"audit mode: the kernel's port unreachable passed, a would-block", kernelAnswer(allQuoted, portUnreachable), true, true, true},
-		{"audit mode: the kernel's echo reply passed, a would-block", kernelAnswer(BpfEventFlagICMP, echoReply), true, true, true},
+		{"audit mode: the kernel's port unreachable passed, not reported", kernelAnswer(allQuoted, portUnreachable), true, true, false},
+		{"audit mode: the kernel's echo reply passed, not reported", kernelAnswer(BpfEventFlagICMP, echoReply), true, true, false},
+		{"audit mode: an echo request on the kernel's socket shape, a would-block", kernelAnswer(BpfEventFlagICMP, echoRequest), true, true, true},
 		{"no raw-socket flag (a forwarded packet, a container's own kernel's answer, AF_PACKET)", forwarded, true, false, true},
 		{"raw ICMP socket with an owner", owned, true, false, true},
 		{"raw ICMP socket with a step tag", stepTagged, true, false, true},
@@ -301,10 +302,20 @@ func TestProcessEvent_InboundICMPAnswer(t *testing.T) {
 				assert.Contains(t, r.log, `level=INFO msg="Protocol blocked"`)
 				return
 			}
-			assert.Empty(t, r.audits, "no audit record")
+			assert.Empty(t, r.audits, "no audit record, block or would-block")
 			assert.Empty(t, r.notified, "no block notification")
 			assert.NotContains(t, r.log, "Protocol blocked")
-			assert.Contains(t, r.log, `level=INFO msg="ICMP reply to inbound traffic dropped"`)
+			assert.NotContains(t, r.log, "Protocol would be blocked")
+			dropped, passed := r.answers.Unreported()
+			if tc.audit {
+				// The packet passed: the line must not say dropped.
+				assert.Contains(t, r.log, `level=INFO msg="ICMP reply to inbound traffic passed (audit mode)"`)
+				assert.NotContains(t, r.log, "dropped")
+				assert.Equal(t, [2]uint64{0, 1}, [2]uint64{dropped, passed})
+			} else {
+				assert.Contains(t, r.log, `level=INFO msg="ICMP reply to inbound traffic dropped"`)
+				assert.Equal(t, [2]uint64{1, 0}, [2]uint64{dropped, passed})
+			}
 			assert.Contains(t, r.log, "dst_ip=34.254.26.219")
 			assert.Contains(t, r.log, "denial=false")
 		})
@@ -322,7 +333,9 @@ func TestProcessEvent_InboundICMPAnswerLoggedOnce(t *testing.T) {
 	assert.Equal(t, 2, strings.Count(r.log, `level=INFO msg="ICMP reply to inbound traffic dropped"`))
 	assert.Equal(t, 3, strings.Count(r.log, `level=DEBUG msg="ICMP reply to inbound traffic dropped"`))
 	assert.Empty(t, r.audits)
-	assert.Equal(t, uint64(5), r.answers.Dropped())
+	dropped, passed := r.answers.Unreported()
+	assert.Equal(t, uint64(5), dropped)
+	assert.Zero(t, passed)
 }
 
 // Past a dozen destinations, one Info line says the rest go to Debug, and
@@ -334,13 +347,13 @@ func TestInboundICMPLogBounded(t *testing.T) {
 	d := &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable"}
 	for i := range inboundICMPAnswerDestinations + 5 {
 		dst := fmt.Sprintf("192.0.2.%d", i+1)
-		l.report("10.0.0.1", dst, func() string { return dst }, d, logger)
+		l.report("10.0.0.1", dst, func() string { return dst }, true, d, logger)
 	}
 	out := buf.String()
 	assert.Equal(t, inboundICMPAnswerDestinations, strings.Count(out, `level=INFO msg="ICMP reply to inbound traffic dropped"`))
 	assert.Equal(t, 1, strings.Count(out, "the rest at Debug"))
 	assert.Equal(t, 5, strings.Count(out, `level=DEBUG msg="ICMP reply to inbound traffic dropped"`))
-	assert.Equal(t, uint64(inboundICMPAnswerDestinations+5), l.total.Load())
+	assert.Equal(t, uint64(inboundICMPAnswerDestinations+5), l.dropped.Load())
 }
 
 // The display name is resolved only for a line that is written: with the
@@ -353,7 +366,7 @@ func TestInboundICMPLogResolvesOnlyWhenLogging(t *testing.T) {
 	d := &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable"}
 	for range 3 {
 		for i := range inboundICMPAnswerDestinations + 5 {
-			l.report("10.0.0.1", fmt.Sprintf("192.0.2.%d", i+1), name, d, logger)
+			l.report("10.0.0.1", fmt.Sprintf("192.0.2.%d", i+1), name, true, d, logger)
 		}
 	}
 	assert.Equal(t, inboundICMPAnswerDestinations, resolved)
@@ -401,20 +414,22 @@ func TestProcessEvent_InboundICMPAnswerEnrichedOwner(t *testing.T) {
 
 // A nil ICMPAnswers demotes nothing.
 func TestProcessEvent_NilICMPAnswers(t *testing.T) {
-	assert.False(t, (*ICMPAnswers)(nil).kernelAnswer(&ICMPDetail{Type: 3}, BpfEventFlagICMPRawSock, true, true))
-	assert.Zero(t, (*ICMPAnswers)(nil).Dropped())
+	assert.False(t, (*ICMPAnswers)(nil).kernelAnswer(&ICMPDetail{Type: 3}, BpfEventFlagICMPRawSock, true))
+	dropped, passed := (*ICMPAnswers)(nil).Unreported()
+	assert.Zero(t, dropped+passed)
 }
 
 // The zero ICMPAnswers is ready: no panic on a demoted answer or at
 // shutdown.
 func TestICMPAnswersZeroValue(t *testing.T) {
 	var a ICMPAnswers
-	assert.False(t, a.kernelAnswer(&ICMPDetail{Type: 3}, BpfEventFlagICMPRawSock, true, true), "demotes nothing until set")
+	assert.False(t, a.kernelAnswer(&ICMPDetail{Type: 3}, BpfEventFlagICMPRawSock, true), "demotes nothing until set")
 	a.SetOwnersComplete(true)
 	d := &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable"}
-	require.True(t, a.kernelAnswer(d, BpfEventFlagICMPRawSock, true, true))
-	a.report("10.0.0.1", "192.0.2.1", func() string { return "192.0.2.1" }, d, slog.New(slog.DiscardHandler))
-	assert.Equal(t, uint64(1), a.Dropped())
+	require.True(t, a.kernelAnswer(d, BpfEventFlagICMPRawSock, true))
+	a.report("10.0.0.1", "192.0.2.1", func() string { return "192.0.2.1" }, false, d, slog.New(slog.DiscardHandler))
+	dropped, passed := a.Unreported()
+	assert.Equal(t, [2]uint64{0, 1}, [2]uint64{dropped, passed})
 }
 
 // orderEnricher records whether the record was already named when

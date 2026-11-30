@@ -56,12 +56,14 @@ type icmpSenders struct {
 }
 
 // Close detaches the hook, if attached, and logs how many of the kernel's
-// answers to inbound traffic were dropped without a denial.
+// answers to inbound traffic went unreported as denials, dropped or, under
+// an auditing policy, passed.
 func (s *icmpSenders) Close() {
 	s.answers.SetOwnersComplete(false)
 	s.detach()
-	if n := s.answers.Dropped(); n > 0 {
-		s.logger.Info("ICMP replies to inbound traffic dropped, not reported as denials", "total", n)
+	if dropped, passed := s.answers.Unreported(); dropped+passed > 0 {
+		s.logger.Info("ICMP replies to inbound traffic not reported as denials",
+			"dropped", dropped, "passed_audit_mode", passed)
 	}
 }
 
@@ -73,7 +75,7 @@ func (s *icmpSenders) Close() {
 // collection of its own). Only where the hook sees every socket that can
 // send through this TC hook (shape.RootSeesEverySocket) can a process's raw
 // ICMP socket be told from the kernel's own, so only there is the kernel's
-// answer to inbound traffic dropped without a denial
+// answer to inbound traffic left unreported as a denial
 // (events.ICMPAnswers.SetOwnersComplete); elsewhere owners are still
 // recorded, and every denied ICMP packet is reported, as before. A socket
 // opened before it attached stays unrecorded.

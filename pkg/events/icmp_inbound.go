@@ -39,7 +39,7 @@ func icmpLogAttrs(d *ICMPDetail) []any {
 
 // ICMPAnswers is how the ring-buffer reader treats the kernel's ICMP
 // answers to inbound traffic: whether it may tell them from a process's
-// (SetOwnersComplete), and the log of those it drops. Nil treats every
+// (SetOwnersComplete), and the log of those it leaves unreported. Nil treats every
 // denied ICMP packet as a protocol block, and so does the zero value until
 // SetOwnersComplete. Use it by pointer.
 type ICMPAnswers struct {
@@ -57,23 +57,24 @@ func NewICMPAnswers() *ICMPAnswers { return &ICMPAnswers{} }
 // ICMP socket from the kernel's.
 func (a *ICMPAnswers) SetOwnersComplete(on bool) { a.ownersComplete.Store(on) }
 
-// Dropped is how many of the kernel's ICMP answers to inbound traffic were
-// dropped without a denial.
-func (a *ICMPAnswers) Dropped() uint64 {
+// Unreported is how many of the kernel's ICMP answers to inbound traffic
+// went unreported as denials: dropped under enforcement, and passed under
+// an auditing policy.
+func (a *ICMPAnswers) Unreported() (dropped, passed uint64) {
 	if a == nil {
-		return 0
+		return 0, 0
 	}
-	return a.log.total.Load()
+	return a.log.dropped.Load(), a.log.passed.Load()
 }
 
 // kernelAnswer is kernelICMPAnswer with a's switch; false for nil.
-func (a *ICMPAnswers) kernelAnswer(d *ICMPDetail, flags uint8, socketless, enforced bool) bool {
-	return a != nil && kernelICMPAnswer(d, flags, socketless, a.ownersComplete.Load(), enforced)
+func (a *ICMPAnswers) kernelAnswer(d *ICMPDetail, flags uint8, socketless bool) bool {
+	return a != nil && kernelICMPAnswer(d, flags, socketless, a.ownersComplete.Load())
 }
 
-// report logs one dropped answer; see inboundICMPLog.report.
-func (a *ICMPAnswers) report(src, dst string, display func() string, d *ICMPDetail, logger *slog.Logger) {
-	a.log.report(src, dst, display, d, logger)
+// report logs one unreported answer; see inboundICMPLog.report.
+func (a *ICMPAnswers) report(src, dst string, display func() string, enforced bool, d *ICMPDetail, logger *slog.Logger) {
+	a.log.report(src, dst, display, enforced, d, logger)
 }
 
 // hasOwner reports whether anything on a prepared, enriched record ties its
@@ -83,9 +84,11 @@ func hasOwner(a *AuditEvent) bool {
 }
 
 // kernelICMPAnswer reports whether a denied ICMP packet is the kernel
-// answering a packet that arrived, which is still dropped, as TCP's RST and
-// SYN-ACK answers to inbound traffic are, but not reported as the job's
-// denial. It is when all of these hold:
+// answering a packet that arrived, which is not reported as the job's
+// denial, as TCP's RST and SYN-ACK answers to inbound traffic are not. The
+// datapath treats it as any denial: dropped under enforcement, passed under
+// an auditing policy, where it writes no would-block either (the owner's
+// decision, 2026-11-30). It is when all of these hold:
 //
 //   - the event says what it was (d), and its type is a reply (0, 14, 16,
 //     18, 43) or an error (3, 4, 5, 11, 12);
@@ -97,11 +100,7 @@ func hasOwner(a *AuditEvent) bool {
 //     raw ICMP socket a process could send it on would have one
 //     (ownersComplete); and, checked after container enrichment, which can
 //     restore an evicted owner from the flow's origin record, still none
-//     (hasOwner);
-//   - the datapath dropped it (enforced). Under an auditing policy it
-//     passed, and stays a would-block with its detail: the decision is the
-//     owner's "still dropped, not reported as a denial", and reaches no
-//     packet that was not dropped.
+//     (hasOwner).
 //
 // Anything else is a protocol block as before: a request (8, 10, 13, 15,
 // 17, 42) or another type, an unreadable type, any packet without the
@@ -110,23 +109,25 @@ func hasOwner(a *AuditEvent) bool {
 //   - Reported as blocks: a container's own kernel's answers, which reach
 //     this host's TC forwarded, with no socket; and a non-first fragment of
 //     the kernel's answer, whose type can't be read.
-//   - Taken for the kernel's and dropped unreported: a process's raw ICMP
+//   - Taken for the kernel's and left unreported: a process's raw ICMP
 //     socket made before the hook attached, or whose owner the LRU
 //     map_sock_pid evicted with no step tag beside it, an eviction the
 //     sender can bring about by opening and connecting sockets; and the
 //     host's own answer to a packet whose source address a sender forged
 //     (a container has CAP_NET_RAW by default), which carries bytes that
 //     sender chose to the forged address. Under enforcement each of these
-//     is still dropped; only its report is lost.
-func kernelICMPAnswer(d *ICMPDetail, flags uint8, socketless, ownersComplete, enforced bool) bool {
-	if d == nil || !enforced || !ownersComplete || !socketless || flags&BpfEventFlagICMPRawSock == 0 {
+//     is dropped and unreported; under an auditing policy it leaves the
+//     machine and is unreported. The owner accepted that trade for audit
+//     mode on 2026-11-30.
+func kernelICMPAnswer(d *ICMPDetail, flags uint8, socketless, ownersComplete bool) bool {
+	if d == nil || !ownersComplete || !socketless || flags&BpfEventFlagICMPRawSock == 0 {
 		return false
 	}
 	kind := ClassifyICMP(d.Type)
 	return kind == ICMPReply || kind == ICMPError
 }
 
-// inboundICMPAnswerDestinations is how many destinations the dropped
+// inboundICMPAnswerDestinations is how many destinations the unreported
 // answers' log names at Info; past that, Debug only.
 const inboundICMPAnswerDestinations = 12
 
@@ -138,17 +139,25 @@ type inboundICMPLog struct {
 	seen      map[string]struct{}
 	max       int
 	overflown bool
-	total     atomic.Uint64
+	dropped   atomic.Uint64 // under enforcement
+	passed    atomic.Uint64 // under an auditing policy
 }
 
 func newInboundICMPLog(maxDestinations int) *inboundICMPLog {
 	return &inboundICMPLog{max: maxDestinations}
 }
 
-// report logs one dropped answer from src to dst, whose display name
-// display resolves only for a line that is written.
-func (l *inboundICMPLog) report(src, dst string, display func() string, d *ICMPDetail, logger *slog.Logger) {
-	l.total.Add(1)
+// report logs one unreported answer from src to dst, which enforced
+// dropped and an auditing policy passed, and whose display name display
+// resolves only for a line that is written.
+func (l *inboundICMPLog) report(src, dst string, display func() string, enforced bool, d *ICMPDetail, logger *slog.Logger) {
+	msg := "ICMP reply to inbound traffic dropped"
+	if enforced {
+		l.dropped.Add(1)
+	} else {
+		l.passed.Add(1)
+		msg = "ICMP reply to inbound traffic passed (audit mode)"
+	}
 	level := slog.LevelDebug
 	overflow := false
 	limit := l.max
@@ -183,5 +192,5 @@ func (l *inboundICMPLog) report(src, dst string, display func() string, d *ICMPD
 		"kind", ClassifyICMP(d.Type).String(),
 	}, icmpLogAttrs(d)...)
 	attrs = append(attrs, "denial", false)
-	logger.Log(ctx, level, "ICMP reply to inbound traffic dropped", attrs...)
+	logger.Log(ctx, level, msg, attrs...)
 }

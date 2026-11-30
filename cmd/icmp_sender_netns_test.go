@@ -51,7 +51,7 @@ type icmpPipeline struct {
 	remote    int
 }
 
-func newICMPPipeline(t *testing.T, shape podenv.Shape) *icmpPipeline {
+func newICMPPipeline(t *testing.T, shape podenv.Shape, audit bool) *icmpPipeline {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root for BPF and network namespaces; covered by the sudo test pass")
@@ -62,6 +62,9 @@ func newICMPPipeline(t *testing.T, shape podenv.Shape) *icmpPipeline {
 	require.NoError(t, bpf.LoadTcBpfObjects(&objs, nil))
 	t.Cleanup(func() { objs.Close() })
 	require.NoError(t, objs.MapDefaultAction.Put(uint32(0), uint8(0))) // deny
+	if audit {
+		require.NoError(t, objs.MapAuditMode.Put(uint32(0), uint8(1))) // pass, and report
+	}
 
 	p := &icmpPipeline{log: &syncBuffer{}, auditPath: filepath.Join(t.TempDir(), "audit.jsonl")}
 	logger := slog.New(slog.NewTextHandler(p.log, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -76,6 +79,7 @@ func newICMPPipeline(t *testing.T, shape podenv.Shape) *icmpPipeline {
 	t.Cleanup(func() { auditLogger.Close() })
 	cm := config.NewConfigManager()
 	require.NoError(t, cm.LoadConfigFromRules(nil, config.ActionDeny))
+	cm.SetAuditMode(audit)
 	rd, err := ringbuf.NewReader(objs.MapEvents)
 	require.NoError(t, err)
 	done := make(chan struct{})
@@ -130,7 +134,7 @@ var hostShape = podenv.Shape{CgroupNS: podenv.CgroupNSHost, PidNS: podenv.PidNSH
 // shape from a raw socket a process opened after the attach is a protocol
 // block naming that process.
 func TestKernelICMPAnswerNotDeniedNetns(t *testing.T) {
-	p := newICMPPipeline(t, hostShape)
+	p := newICMPPipeline(t, hostShape, false)
 
 	p.probeClosedPort(t)
 	require.Eventually(t, func() bool {
@@ -165,7 +169,7 @@ func TestKernelICMPAnswerNotDeniedNetns(t *testing.T) {
 // demoted: the kernel's own answer is a protocol block, and the Info line
 // says why.
 func TestKernelICMPAnswerScopedShapeNetns(t *testing.T) {
-	p := newICMPPipeline(t, podenv.Shape{CgroupNS: podenv.CgroupNSPrivate, CgroupPath: "/", CgroupMount: podenv.CgroupMountOurs})
+	p := newICMPPipeline(t, podenv.Shape{CgroupNS: podenv.CgroupNSPrivate, CgroupPath: "/", CgroupMount: podenv.CgroupMountOurs}, false)
 	assert.Contains(t, p.log.String(), `msg="ICMP senders are named, but every denied ICMP packet is reported as a block`)
 	assert.Contains(t, p.log.String(), "private cgroup namespace")
 
@@ -178,6 +182,22 @@ func TestKernelICMPAnswerScopedShapeNetns(t *testing.T) {
 	assert.Equal(t, "port-unreachable", r.ICMP.Name)
 	assert.Zero(t, r.PID, "the kernel's own socket")
 	assert.NotContains(t, p.log.String(), "ICMP reply to inbound traffic dropped")
+}
+
+// Under an auditing policy the kernel's answer passes, and is not reported
+// either (the owner's decision, 2026-11-30): no would-block record, and a
+// line that says it passed.
+func TestKernelICMPAnswerAuditModeNetns(t *testing.T) {
+	p := newICMPPipeline(t, hostShape, true)
+	p.probeClosedPort(t)
+	require.Eventually(t, func() bool {
+		return strings.Contains(p.log.String(), `msg="ICMP reply to inbound traffic passed (audit mode)"`)
+	}, 5*time.Second, 20*time.Millisecond, p.log.String())
+	assert.NotContains(t, p.log.String(), "Protocol would be blocked")
+	assert.NotContains(t, p.log.String(), "inbound traffic dropped")
+	recs, err := readAuditFile(p.auditPath)
+	require.NoError(t, err)
+	assert.Empty(t, recs, "no would-block record")
 }
 
 // readAuditFile reads an audit log's records.

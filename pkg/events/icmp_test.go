@@ -391,3 +391,15 @@ func TestProcessEvent_NilICMPAnswers(t *testing.T) {
 	assert.False(t, (*ICMPAnswers)(nil).kernelAnswer(&ICMPDetail{Type: 3}, BpfEventFlagICMPRawSock, true, true))
 	assert.Zero(t, (*ICMPAnswers)(nil).Dropped())
 }
+
+// The zero ICMPAnswers is ready: no panic on a demoted answer or at
+// shutdown.
+func TestICMPAnswersZeroValue(t *testing.T) {
+	var a ICMPAnswers
+	assert.False(t, a.kernelAnswer(&ICMPDetail{Type: 3}, BpfEventFlagICMPRawSock, true, true), "demotes nothing until set")
+	a.SetOwnersComplete(true)
+	d := &ICMPDetail{Type: 3, Code: 3, Name: "port-unreachable"}
+	require.True(t, a.kernelAnswer(d, BpfEventFlagICMPRawSock, true, true))
+	a.report("10.0.0.1", "192.0.2.1", func() string { return "192.0.2.1" }, d, slog.New(slog.DiscardHandler))
+	assert.Equal(t, uint64(1), a.Dropped())
+}

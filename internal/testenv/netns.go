@@ -101,10 +101,16 @@ func UDPSocketIn(t *testing.T, name, bind string, port int) int {
 			return
 		}
 		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-		if err == nil {
-			err = unix.Bind(fd, &unix.SockaddrInet4{Port: port, Addr: netip.MustParseAddr(bind).As4()})
+		if err != nil {
+			ch <- result{-1, err}
+			return
 		}
-		ch <- result{fd, err}
+		if err := unix.Bind(fd, &unix.SockaddrInet4{Port: port, Addr: netip.MustParseAddr(bind).As4()}); err != nil {
+			unix.Close(fd) // or it pins the namespace for the rest of the run
+			ch <- result{-1, err}
+			return
+		}
+		ch <- result{fd, nil}
 	}()
 	r := <-ch
 	if r.err != nil {

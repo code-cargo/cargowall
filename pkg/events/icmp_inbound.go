@@ -40,17 +40,16 @@ func icmpLogAttrs(d *ICMPDetail) []any {
 // ICMPAnswers is how the ring-buffer reader treats the kernel's ICMP
 // answers to inbound traffic: whether it may tell them from a process's
 // (SetOwnersComplete), and the log of those it drops. Nil treats every
-// denied ICMP packet as a protocol block.
+// denied ICMP packet as a protocol block, and so does the zero value until
+// SetOwnersComplete. Use it by pointer.
 type ICMPAnswers struct {
 	ownersComplete atomic.Bool
-	log            *inboundICMPLog
+	log            inboundICMPLog
 }
 
 // NewICMPAnswers is an ICMPAnswers that demotes nothing until
-// SetOwnersComplete.
-func NewICMPAnswers() *ICMPAnswers {
-	return &ICMPAnswers{log: newInboundICMPLog(inboundICMPAnswerDestinations)}
-}
+// SetOwnersComplete; the zero value is the same.
+func NewICMPAnswers() *ICMPAnswers { return &ICMPAnswers{} }
 
 // SetOwnersComplete says whether every raw ICMP socket that can send
 // through this TC hook has its owner recorded. Without it every denied ICMP
@@ -130,7 +129,8 @@ func kernelICMPAnswer(d *ICMPDetail, flags uint8, socketless, ownersComplete, en
 const inboundICMPAnswerDestinations = 12
 
 // inboundICMPLog logs the first answer to each of up to max destinations
-// at Info, says once at Info when the rest go to Debug, and counts them all.
+// (inboundICMPAnswerDestinations when 0) at Info, says once at Info when
+// the rest go to Debug, and counts them all. Its zero value is ready.
 type inboundICMPLog struct {
 	mu        sync.Mutex
 	seen      map[string]struct{}
@@ -140,7 +140,7 @@ type inboundICMPLog struct {
 }
 
 func newInboundICMPLog(maxDestinations int) *inboundICMPLog {
-	return &inboundICMPLog{seen: make(map[string]struct{}), max: maxDestinations}
+	return &inboundICMPLog{max: maxDestinations}
 }
 
 // report logs one dropped answer from src to dst, whose display name
@@ -149,9 +149,16 @@ func (l *inboundICMPLog) report(src, dst string, display func() string, d *ICMPD
 	l.total.Add(1)
 	level := slog.LevelDebug
 	overflow := false
+	limit := l.max
+	if limit == 0 {
+		limit = inboundICMPAnswerDestinations
+	}
 	l.mu.Lock()
+	if l.seen == nil {
+		l.seen = make(map[string]struct{})
+	}
 	if _, seen := l.seen[dst]; !seen {
-		if len(l.seen) < l.max {
+		if len(l.seen) < limit {
 			l.seen[dst] = struct{}{}
 			level = slog.LevelInfo
 		} else if !l.overflown {
@@ -164,7 +171,7 @@ func (l *inboundICMPLog) report(src, dst string, display func() string, d *ICMPD
 	ctx := context.Background()
 	if overflow {
 		logger.Info("ICMP replies to inbound traffic: more destinations than are logged at Info; the rest at Debug",
-			"logged_destinations", l.max)
+			"logged_destinations", limit)
 	}
 	if !logger.Enabled(ctx, level) {
 		return

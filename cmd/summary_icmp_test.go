@@ -121,3 +121,26 @@ func TestSummary_Run_NoDeniedWithoutICMPRecords(t *testing.T) {
 	assert.Contains(t, out, "| Protocols blocked | 0 |")
 	assert.NotContains(t, out, "(ICMP")
 }
+
+// The dedup backfills fields onto the row it keeps; the row's ICMP label,
+// found at render by the row's key, survives it.
+func TestSummary_BackfilledRowKeepsICMPLabel(t *testing.T) {
+	ts := time.Now()
+	later := icmpBlock(ts, &events.ICMPDetail{Type: 8, Name: "echo-request"})
+	later.CNAMEChain = []string{"a.example", "b.example"}
+	later.AutoAllowedType = "dns"
+	steps := []StepEvents{{Step: GitHubStep{Name: "build"}, Events: []events.AuditEvent{
+		icmpBlock(ts, portUnreachableFrom(41641)),
+		later,
+	}}}
+	deduplicateStepEvents(steps)
+	require.Len(t, steps[0].Events, 1)
+	row := steps[0].Events[0]
+	require.Equal(t, later.CNAMEChain, row.CNAMEChain, "backfilled")
+	require.Equal(t, "dns", row.AutoAllowedType, "backfilled")
+	assert.Equal(t, "34.254.26.219 (ICMP: port-unreachable answering UDP, echo-request)",
+		(&SummaryCmd{}).eventDestination(row, steps[0].icmp[rowKey(row)]...))
+
+	out := runSummary(t, []events.AuditEvent{icmpBlock(ts, portUnreachableFrom(41641)), later})
+	assert.Contains(t, out, "34.254.26.219 (ICMP: port-unreachable answering UDP, echo-request)")
+}

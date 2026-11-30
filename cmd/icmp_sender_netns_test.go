@@ -102,12 +102,21 @@ func (p *icmpPipeline) probeClosedPort(t *testing.T) {
 // records waits for the audit log to hold n records, and returns them.
 func (p *icmpPipeline) records(t *testing.T, n int) []events.AuditEvent {
 	t.Helper()
+	// The condition runs off the test goroutine: it may not fail the test,
+	// and a line the logger is still writing doesn't parse yet.
 	var got []events.AuditEvent
 	require.Eventually(t, func() bool {
-		got = readAuditFile(t, p.auditPath)
+		recs, err := readAuditFile(p.auditPath)
+		if err != nil {
+			return false
+		}
+		got = recs
 		return len(got) >= n
 	}, 5*time.Second, 20*time.Millisecond)
-	return got
+	recs, err := readAuditFile(p.auditPath)
+	require.NoError(t, err)
+	require.Len(t, recs, len(got))
+	return recs
 }
 
 // hostShape is a runner VM's: the hook at the machine's root sees every socket.
@@ -170,17 +179,20 @@ func TestKernelICMPAnswerScopedShapeNetns(t *testing.T) {
 }
 
 // readAuditFile reads an audit log's records.
-func readAuditFile(t *testing.T, path string) []events.AuditEvent {
-	t.Helper()
+func readAuditFile(path string) ([]events.AuditEvent, error) {
 	f, err := os.Open(path)
-	require.NoError(t, err)
+	if err != nil {
+		return nil, err
+	}
 	defer f.Close()
 	var out []events.AuditEvent
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		var e events.AuditEvent
-		require.NoError(t, json.Unmarshal(sc.Bytes(), &e))
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			return nil, err
+		}
 		out = append(out, e)
 	}
-	return out
+	return out, sc.Err()
 }

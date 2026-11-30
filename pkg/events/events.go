@@ -261,11 +261,14 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 	// a denial (ICMPAnswers.kernelAnswer), is prepared without naming its
 	// destination: no DNS-cache or reverse lookup for an event that is
 	// likely discarded. It is named below if enrichment finds it an owner.
+	// The run's posture, read once: the demotion and the record agree on
+	// whether the datapath dropped this packet.
+	audit := configMgr.IsAuditMode()
 	var icmp *ICMPDetail
 	answer := false
 	if event.IsProtocolBlock() {
 		icmp = icmpDetailFromEvent(event)
-		answer = icmpAnswers.kernelAnswer(icmp, event.Flags, socketless, !configMgr.IsAuditMode())
+		answer = icmpAnswers.kernelAnswer(icmp, event.Flags, socketless, !audit)
 	}
 
 	// The resolve → late-allow → base-audit sequence is shared with the
@@ -273,7 +276,7 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 	// events are otherwise never degraded: this reader already owns the full
 	// preparation cost by design.
 	out, lateAllowed, matchedRule := prepareOutcome(configMgr, fw, l7, logger,
-		event.Allowed == 0, answer, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
+		event.Allowed == 0, answer, audit, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
 		event.Pid, event.StepOrdinal)
 
 	out.Audit.jobJudged = socketless

@@ -17,6 +17,9 @@
 package cmd
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -72,4 +75,45 @@ func TestSummary_Run_ICMPDetail(t *testing.T) {
 	out := runSummary(t, []events.AuditEvent{icmpBlock(ts, portUnreachableFrom(41641)), icmpBlock(ts, portUnreachableFrom(52000))})
 	assert.Contains(t, out, "34.254.26.219 (ICMP port-unreachable, answering UDP)")
 	assert.Equal(t, 1, strings.Count(out, "34.254.26.219 (ICMP port-unreachable, answering UDP)"))
+}
+
+// One process denied two ICMP messages to one host: two rows in the rendered
+// summary, one pushed event, since the proto carries no ICMP message and
+// the two would be identical in every field it has.
+func TestPushToApi_FoldsICMPMessages(t *testing.T) {
+	var got struct {
+		Steps []struct {
+			Events []map[string]any `json:"events"`
+		} `json:"steps"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"job_id": "job-1"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	ts := time.Now()
+	steps := []StepEvents{{Step: GitHubStep{Name: "build"}, Events: []events.AuditEvent{
+		icmpBlock(ts, portUnreachableFrom(41641)),
+		icmpBlock(ts, &events.ICMPDetail{Type: 8, Name: "echo-request"}),
+	}}}
+	deduplicateStepEvents(steps)
+	require.Len(t, steps[0].Events, 2, "two rows in the summary")
+
+	c := &SummaryCmd{ApiUrl: srv.URL, Token: "test-token", JobName: "build"}
+	_, err := c.pushToApi(steps, nil, steps[0].Events)
+	require.NoError(t, err)
+	require.Len(t, got.Steps, 1)
+	assert.Len(t, got.Steps[0].Events, 1, "one pushed event")
+}
+
+// A run whose only ICMP traffic was the kernel's answers to inbound traffic
+// has no record of them (pkg/events writes none), so its summary shows
+// nothing denied.
+func TestSummary_Run_NoDeniedWithoutICMPRecords(t *testing.T) {
+	ts := time.Now()
+	out := runSummary(t, []events.AuditEvent{makeEvent(t, events.EventConnectionAllowed, "github.com", "140.82.114.3", "git", 443, ts)})
+	assert.Contains(t, out, "| Protocols blocked | 0 |")
+	assert.NotContains(t, out, "(ICMP")
 }

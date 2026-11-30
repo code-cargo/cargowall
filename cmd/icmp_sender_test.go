@@ -48,7 +48,7 @@ func TestAttachICMPSenders_Refused(t *testing.T) {
 	out := buf.String()
 	assert.Equal(t, 1, strings.Count(out, "\n"), out)
 	assert.Contains(t, out, `level=INFO msg="ICMP senders will not be named`)
-	assert.Contains(t, out, "every ICMP reply or error counts as the kernel's answer to inbound traffic, not a denial")
+	assert.Contains(t, out, "an ICMP reply or error with no step tag or container counts as the kernel's answer to inbound traffic, not a denial")
 	assert.Contains(t, out, "invalid func unknown#46")
 	assert.Equal(t, bpf.TcBpfObjects{}, tc)
 }

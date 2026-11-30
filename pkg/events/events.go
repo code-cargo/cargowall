@@ -210,6 +210,29 @@ func icmpDetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
 	return d
 }
 
+// adoptEnrichment copies onto a prepared socketless event's record what
+// container enrichment, run on e beforehand, attributed: the fields
+// ContainerEnricher writes, on a record that had none of them (no pid, no
+// process, no step tag) and the event's own source.
+func adoptEnrichment(a, e *AuditEvent) {
+	if e.StepOrdinal != 0 {
+		a.StepOrdinal = e.StepOrdinal
+	}
+	if e.PID != 0 {
+		a.PID = e.PID
+	}
+	if e.Process != "" {
+		a.Process = e.Process
+	}
+	if e.SrcIP != "" {
+		a.SrcIP = e.SrcIP
+	}
+	a.ContainerOrigin = a.ContainerOrigin || e.ContainerOrigin
+	if e.ContainerID != "" {
+		a.ContainerID = e.ContainerID
+	}
+}
+
 // ContainerEnricher adopts container attribution onto a TC event that arrived
 // with no socket identity (pid 0, ordinal 0) — the signature of a NATed
 // container flow, whose socket sits behind a netns crossing the TC hook
@@ -246,6 +269,35 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 			(event.DstIp>>8)&0xFF, event.DstIp&0xFF)
 	}
 
+	// pid=0 AND ordinal=0 is the no-socket-at-TC signature (NATed container
+	// flows, plus rare map_sock_pid evictions); anything with either field
+	// set was attributed normally and must not be second-guessed.
+	socketless := event.Pid == 0 && event.StepOrdinal == 0
+
+	// An ICMP answer with no owner is the kernel's answer to inbound
+	// traffic, not a denial (see hasOwner): decided here, before any
+	// preparation, so it costs no reverse lookup. Its enrichment, which may
+	// still name an owner, is kept for the event's own record if it does.
+	var icmp *ICMPDetail
+	var enriched *AuditEvent
+	if event.Allowed == 0 && event.IsProtocolBlock() {
+		icmp = icmpDetailFromEvent(event)
+		if icmpAnswer(icmp) && socketless {
+			enriched = &AuditEvent{}
+			if enricher != nil {
+				enricher.Enrich(enriched, event)
+			}
+			if !hasOwner(enriched) {
+				display := configMgr.LookupHostnameByIP(dstIP)
+				if display == "" {
+					display = dstIP
+				}
+				inboundICMPAnswers.report(srcIP, dstIP, display, !configMgr.IsAuditMode(), icmp, logger)
+				return
+			}
+		}
+	}
+
 	// The resolve → late-allow → base-audit sequence is shared with the
 	// cgroup hook's ReportVerdict — see prepareOutcome in outcome.go. TC
 	// events are never degraded: this reader already owns the full
@@ -254,12 +306,11 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 		event.Allowed == 0, false, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
 		event.Pid, event.StepOrdinal)
 
-	// pid=0 AND ordinal=0 is the no-socket-at-TC signature (NATed container
-	// flows, plus rare map_sock_pid evictions); anything with either field
-	// set was attributed normally and must not be second-guessed.
-	socketless := event.Pid == 0 && event.StepOrdinal == 0
 	out.Audit.jobJudged = socketless
-	if enricher != nil && socketless {
+	switch {
+	case enriched != nil:
+		adoptEnrichment(&out.Audit, enriched)
+	case enricher != nil && socketless:
 		enricher.Enrich(&out.Audit, event)
 	}
 
@@ -285,12 +336,7 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 			event.IsProtocolBlock(), event.DstPort, getProtocolName(uint8(event.DstPort)),
 			event.Flags&BpfEventFlagMidstream != 0)
 		if out.Kind == OutcomeProtocolBlocked {
-			out.Audit.ICMP = icmpDetailFromEvent(event)
-			// After enrichment, which may still name a container's process.
-			if inboundICMPAnswer(&out.Audit) {
-				inboundICMPAnswers.report(out, logger)
-				return
-			}
+			out.Audit.ICMP = icmp
 		}
 	}
 

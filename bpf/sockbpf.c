@@ -22,9 +22,14 @@
 // loses only the ICMP sender's name: never the TC program or the other
 // hooks.
 //
-// A socket opened before the hook attached stays unrecorded. The step tag
-// needs nothing here: stepbpf.c's sock_create hook already tags every
-// socket at birth when step attribution is on.
+// A process's ICMP packet still shows no owner at TC in these cases, and
+// pkg/events then takes a reply or error for the kernel's answer to inbound
+// traffic: a socket opened before the hook attached; an owner evicted from
+// map_sock_pid, an LRU map that later connects and sends refill, with no
+// step tag beside it; and a frame written on an AF_PACKET socket, which
+// passes no inet socket hook but crosses TC egress. The step tag needs
+// nothing here: stepbpf.c's sock_create hook already tags every socket at
+// birth when step attribution is on.
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>

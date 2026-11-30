@@ -454,6 +454,35 @@ func backfillDistinguishingFields(rep, dup *events.AuditEvent) {
 	}
 }
 
+// stepEventKey is an event's row in a step: one per process, reported
+// destination, port, protocol and event type, and with byICMP one per ICMP
+// message besides.
+func stepEventKey(event events.AuditEvent, byICMP bool) dedupKey {
+	key := dedupKey{
+		process: event.Process, dest: event.ReportedDestName(), port: event.DstPort, protocol: event.Protocol,
+		eventType: event.EventType,
+	}
+	if byICMP {
+		key.icmp = event.ICMP.Summary()
+	}
+	return key
+}
+
+// foldForPush folds a step's rows that the API push can't tell apart: the
+// proto carries no ICMP message, so two ICMP messages to one host, two rows
+// in the rendered summary, are one pushed event, as before they were split.
+func foldForPush(stepEvents []events.AuditEvent) []events.AuditEvent {
+	seen := make(map[dedupKey]bool, len(stepEvents))
+	folded := make([]events.AuditEvent, 0, len(stepEvents))
+	for _, e := range stepEvents {
+		if key := stepEventKey(e, false); !seen[key] {
+			seen[key] = true
+			folded = append(folded, e)
+		}
+	}
+	return folded
+}
+
 func deduplicateStepEvents(stepEvents []StepEvents) {
 	for i := range stepEvents {
 		seen := make(map[dedupKey]int) // key -> index into deduped
@@ -461,10 +490,7 @@ func deduplicateStepEvents(stepEvents []StepEvents) {
 		for _, event := range stepEvents[i].Events {
 			// ReportedDestName so distinct presented SNIs denied on one shared
 			// edge IP stay distinct rows instead of collapsing into one.
-			key := dedupKey{
-				process: event.Process, dest: event.ReportedDestName(), port: event.DstPort, protocol: event.Protocol,
-				icmp: event.ICMP.Summary(), eventType: event.EventType,
-			}
+			key := stepEventKey(event, true)
 			if idx, exists := seen[key]; exists {
 				backfillDistinguishingFields(&deduped[idx], &event)
 				continue
@@ -579,7 +605,7 @@ func (c *SummaryCmd) pushToApi(stepEvents []StepEvents, steps []GitHubStep, rawE
 				step.CompletedAt = timestamppb.New(se.Step.CompletedAt)
 			}
 
-			for _, e := range se.Events {
+			for _, e := range foldForPush(se.Events) {
 				protoEvent := auditEventToProto(e)
 				step.Events = append(step.Events, protoEvent)
 				allEvents = append(allEvents, e)

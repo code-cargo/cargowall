@@ -14,12 +14,7 @@
 
 package events
 
-import (
-	"context"
-	"fmt"
-	"log/slog"
-	"sync"
-)
+import "fmt"
 
 // ICMPDetail is what a denied ICMPv4 packet was: its type and code, and for
 // an error, the packet it answers.
@@ -140,20 +135,6 @@ func icmpName(icmpType, code uint8) string {
 	return fmt.Sprintf("type-%d", icmpType)
 }
 
-// icmpLogAttrs are the log attributes for what an ICMP packet was: its type,
-// code and name, and for an error the packet it answers, direction
-// explicit. None without detail.
-func icmpLogAttrs(d *ICMPDetail) []any {
-	if d == nil {
-		return nil
-	}
-	attrs := []any{"icmp_type", d.Type, "icmp_code", d.Code, "icmp", d.Name}
-	if d.TriggeredBy != nil {
-		attrs = append(attrs, "triggered_by", d.TriggeredBy.String())
-	}
-	return attrs
-}
-
 // Summary is the message as the job summary names it: the name, and for an
 // error the protocol of the packet it answers, such as
 // "port-unreachable, answering UDP". The quoted ports and addresses stay out,
@@ -167,69 +148,4 @@ func (d *ICMPDetail) Summary() string {
 		return d.Name + ", answering " + d.TriggeredBy.Protocol
 	}
 	return d.Name
-}
-
-// inboundICMPAnswer reports whether a denied ICMP packet is the kernel
-// answering a packet that arrived, not anything the job chose to send: a
-// reply or an error that no known process sent (no pid recorded for its
-// socket, and container enrichment found none). Such a packet is still
-// dropped, as TCP's RST and SYN-ACK answers to inbound traffic are, but it
-// is not reported as the job's denial. A request is a denial whoever sent
-// it, and so is any ICMP packet a recorded process sent, a reply or error
-// it crafted included, and one whose type couldn't be read.
-//
-// Where the ping and raw socket hook did not load, no ICMP socket has an
-// owner, so the type alone decides. A packet forwarded from a container has
-// no socket at TC either: a container process that crafts a reply or error
-// on a raw socket is dropped without a denial unless enrichment names its
-// process, as TCP's answers are today.
-func inboundICMPAnswer(a *AuditEvent) bool {
-	if a.ICMP == nil || a.PID != 0 || a.Process != "" {
-		return false
-	}
-	kind := ClassifyICMP(a.ICMP.Type)
-	return kind == ICMPReply || kind == ICMPError
-}
-
-// inboundICMPAnswers logs the dropped answers to inbound traffic: once at
-// Info per destination and message per run, then at Debug.
-var inboundICMPAnswers = newInboundICMPLog(4096)
-
-// inboundICMPLog remembers which (destination, message) pairs it has
-// logged at Info, up to max; past that, every new one goes to Debug.
-type inboundICMPLog struct {
-	mu   sync.Mutex
-	seen map[string]struct{}
-	max  int
-}
-
-func newInboundICMPLog(maxEntries int) *inboundICMPLog {
-	return &inboundICMPLog{seen: make(map[string]struct{}), max: maxEntries}
-}
-
-func (l *inboundICMPLog) report(o Outcome, logger *slog.Logger) {
-	a := o.Audit
-	key := a.DstIP + " " + a.ICMP.Summary()
-	l.mu.Lock()
-	_, seen := l.seen[key]
-	first := !seen && len(l.seen) < l.max
-	if first {
-		l.seen[key] = struct{}{}
-	}
-	l.mu.Unlock()
-
-	msg := "ICMP reply to inbound traffic dropped"
-	if !o.Enforced {
-		msg = "ICMP reply to inbound traffic would be dropped (audit mode)"
-	}
-	level := slog.LevelDebug
-	if first {
-		level = slog.LevelInfo
-	}
-	attrs := append([]any{
-		"src", a.SrcIP, "dst", o.DisplayHostname, "dst_ip", a.DstIP,
-		"kind", ClassifyICMP(a.ICMP.Type).String(),
-	}, icmpLogAttrs(a.ICMP)...)
-	attrs = append(attrs, "denial", false)
-	logger.Log(context.Background(), level, msg, attrs...)
 }

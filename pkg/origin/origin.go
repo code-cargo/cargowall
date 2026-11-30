@@ -347,8 +347,8 @@ func Start(tcObjs *bpf.TcBpfObjects, scope podenv.Scope, logger *slog.Logger) (*
 	// tcbpf's maps are sized at its load: its tag map shrunk where step
 	// attribution is off, its rule maps to the policy's steps. Each stand-in
 	// takes its map's size, or the replacement is refused.
-	for name, m := range replacements {
-		spec.Maps[name].MaxEntries = m.MaxEntries()
+	if err := bpf.SizeReplacements(spec, replacements); err != nil {
+		return nil, err
 	}
 	if scope.Limited() {
 		// Set before load, with the map it reads: the program never judges,

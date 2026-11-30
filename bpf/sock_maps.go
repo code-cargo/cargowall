@@ -22,21 +22,32 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// SockMapsFrom sizes a sockbpf spec's maps as the loaded tcbpf collection's
-// that it shares, and returns them as the load's MapReplacements: tcbpf's
-// map_task_nspid is shrunk when step attribution is off (cmd's loadTcSpec),
-// and a replacement must match its spec.
+// SizeReplacements sizes each map of spec that replacements replaces as the
+// loaded map that replaces it, for the load's MapReplacements, which refuse
+// a map whose spec doesn't match. A collection sharing tcbpf's maps needs
+// it: tcbpf sizes them at its load (cmd's loadTcSpec shrinks the step maps
+// when step attribution is off, and SizeRuleMaps sizes the rule maps for
+// the policy), so a stand-in's declared size can be wrong.
+func SizeReplacements(spec *ebpf.CollectionSpec, replacements map[string]*ebpf.Map) error {
+	for name, m := range replacements {
+		ms := spec.Maps[name]
+		if ms == nil || m == nil {
+			return errors.New("map " + name + " is shared, and the spec or the loaded collection lacks it (stale generated code)")
+		}
+		ms.MaxEntries = m.MaxEntries()
+	}
+	return nil
+}
+
+// SockMapsFrom is a sockbpf spec's MapReplacements: tcbpf's socket-owner
+// maps, the spec's stand-ins sized as they were loaded (SizeReplacements).
 func SockMapsFrom(spec *ebpf.CollectionSpec, tc *TcBpfObjects) (map[string]*ebpf.Map, error) {
 	shared := map[string]*ebpf.Map{
 		SockBpfMapMapSockPid:   tc.MapSockPid,
 		SockBpfMapMapTaskNspid: tc.MapTaskNspid,
 	}
-	for name, m := range shared {
-		ms := spec.Maps[name]
-		if ms == nil || m == nil {
-			return nil, errors.New("sockbpf shares " + name + " with tcbpf, and one of them lacks it (stale generated code)")
-		}
-		ms.MaxEntries = m.MaxEntries()
+	if err := SizeReplacements(spec, shared); err != nil {
+		return nil, err
 	}
 	return shared, nil
 }

@@ -49,13 +49,13 @@ var loadSockObjects = func(tc *bpf.TcBpfObjects, logger *slog.Logger, objs *bpf.
 // packet's event names its process. It is optional: where the kernel won't
 // load or attach the hook, startup goes on exactly as without it, with one
 // Info line, and the TC program and the other hooks are untouched (it is a
-// collection of its own); then no ICMP socket has an owner, and an ICMP
-// packet's type alone decides whether its drop is a denial (see
-// events.inboundICMPAnswer). A socket opened before it attached stays
-// unrecorded. The returned func detaches it.
+// collection of its own); then no ICMP socket has a pid, and an ICMP
+// packet's type, with any step tag or container, decides whether its drop
+// is a denial (see events.hasOwner). A socket opened before it attached
+// stays unrecorded. The returned func detaches it.
 func attachICMPSenders(tc *bpf.TcBpfObjects, cgroupPath string, logger *slog.Logger) (detach func()) {
 	const off = "ICMP senders will not be named: ping and raw socket owners are not recorded, " +
-		"so every ICMP reply or error counts as the kernel's answer to inbound traffic, not a denial"
+		"so an ICMP reply or error with no step tag or container counts as the kernel's answer to inbound traffic, not a denial"
 	var objs bpf.SockBpfObjects
 	if err := loadSockObjects(tc, logger, &objs); err != nil {
 		logger.Info(off, "reason", cargowallEbpf.RejectionReason(err))

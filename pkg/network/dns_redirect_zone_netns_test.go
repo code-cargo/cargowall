@@ -21,11 +21,11 @@ import (
 	"encoding/binary"
 	"log/slog"
 	"net"
-	"slices"
 	"testing"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
+	"github.com/mdlayher/netlink"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -77,7 +77,6 @@ func TestDNSRedirect_OwnQueriesApart(t *testing.T) {
 	t.Cleanup(func() { _ = r.Teardown() })
 	require.NoError(t, r.zoneRefused)
 	require.Equal(t, 2, redirectRules(t)["inet rawoutput"])
-	require.Empty(t, tableRules(t, probeTable), "asking the kernel about the zone must leave nothing in place")
 
 	for i, c := range []struct {
 		resolver string
@@ -207,7 +206,9 @@ func TestDNSRedirect_OwnQueriesUntracked(t *testing.T) {
 // which a ct key no kernel has stands in for, gets the same redirect without
 // the proxy's own queries' zone, and a warning that says what it costs. The
 // refusal is the zone's alone: the family and the owner flag are as the
-// kernel takes them.
+// kernel takes them. And it leaves the redirect's socket as it found it:
+// the table's delete at teardown is answered for itself, not by what the
+// refused transaction left queued.
 func TestDNSRedirect_OwnZoneRefused(t *testing.T) {
 	enterNetns(t)
 	addTun(t, "cw0", net.IPv4(10, 53, 0, 1))
@@ -224,7 +225,6 @@ func TestDNSRedirect_OwnZoneRefused(t *testing.T) {
 	require.Nil(t, r.IPv6Refused(), "the zone's refusal must not be taken for the family's")
 	require.Equal(t, owns, r.owned, "the zone's refusal must not be taken for the owner flag's")
 	require.Equal(t, map[string]int{"inet output": 10, "inet input": 2}, redirectRules(t))
-	require.Empty(t, tableRules(t, probeTable), "asking the kernel about the zone must leave nothing in place")
 	require.Contains(t, logged.String(), "level=WARN")
 	require.Contains(t, logged.String(), "built without CONFIG_NF_CONNTRACK_ZONES")
 	require.Contains(t, logged.String(), "own_queries_zone=false")
@@ -235,105 +235,31 @@ func TestDNSRedirect_OwnZoneRefused(t *testing.T) {
 	query(t, "10.53.0.2:53", "marked", true)
 	got, _ = received(t, proxy, absent)
 	require.Empty(t, got, "without the zone the proxy's own query still leaves")
+
+	require.NoError(t, r.Teardown())
+	require.NotContains(t, logged.String(), "Deleting the DNS redirect table failed",
+		"the refused zone's answers must not be read as the delete's")
+	require.Contains(t, logged.String(), "DNS redirect removed")
+	require.Empty(t, redirectRules(t))
 }
 
-// tablesNamed is the families that hold a table called name, sorted.
-func tablesNamed(t *testing.T, name string) []string {
-	t.Helper()
-	conn, err := nftables.New()
-	require.NoError(t, err)
-	tables, err := conn.ListTables()
-	require.NoError(t, err)
-	var fams []string
-	for _, table := range tables {
-		if table.Name == name {
-			fams = append(fams, tableFamily(table.Family).String())
-		}
-	}
-	slices.Sort(fams)
-	return fams
-}
-
-// addForeignTable makes a table called name in family fam that no socket
-// owns, with a chain no hook runs and one rule in it: another program's.
-func addForeignTable(t *testing.T, fam nftables.TableFamily, name string) {
-	t.Helper()
-	conn, err := nftables.New()
-	require.NoError(t, err)
-	table := conn.AddTable(&nftables.Table{Family: fam, Name: name})
-	chain := conn.AddChain(&nftables.Chain{Name: "theirs", Table: table})
-	conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: []expr.Any{&expr.Verdict{Kind: expr.VerdictReturn}}})
-	require.NoError(t, conn.Flush())
-}
-
-// TestDNSRedirect_ProbeNameTaken: a table already standing under the name
-// the zone question is put through is not the redirect's to touch, and its
-// standing there is not the kernel's answer. With one no socket owns, a
-// chain and a rule in it, in each family an install uses, the install
-// leaves it as it was, puts the question under this process's own name,
-// which leaves nothing, and the redirect has its zone.
-func TestDNSRedirect_ProbeNameTaken(t *testing.T) {
+// TestTransactKeep: a refused transaction on a socket that is kept leaves
+// none of its answers behind. The zone's chain with a key no kernel has is
+// refused once for each of its two rules; the transaction that follows on
+// the same socket, the table's delete, is answered for itself.
+func TestTransactKeep(t *testing.T) {
 	enterNetns(t)
-	addForeignTable(t, nftables.TableFamilyINet, probeTable)
-	addForeignTable(t, nftables.TableFamilyIPv4, probeTable)
-	theirs := map[string]int{"inet theirs": 1, "ip theirs": 1}
-	require.Equal(t, theirs, tableRules(t, probeTable))
-
-	for _, ipv6 := range []bool{true, false} {
-		fam := "ip"
-		if ipv6 {
-			fam = "inet"
-		}
-		r := NewDNSRedirect(discardLogger())
-		require.NoError(t, r.Install(RedirectSpec{IPv6: ipv6}), "%s: a taken name must not cost the redirect", fam)
-		require.NoError(t, r.zoneRefused, "%s: a taken name must not be taken for a kernel without zones", fam)
-		require.Equal(t, 2, redirectRules(t)[fam+" rawoutput"], "%s: the zone's chain", fam)
-		require.Equal(t, theirs, tableRules(t, probeTable), "%s: the table already there must stand as it was", fam)
-		require.Equal(t, []string{"inet", "ip"}, tablesNamed(t, probeTable))
-		require.Empty(t, tablesNamed(t, probeTableOwn()), "%s: asking under the other name must leave nothing in place", fam)
-		require.NoError(t, r.Teardown())
-	}
-}
-
-// TestDNSRedirect_ProbeNameOwned: a table another socket owns under that
-// name, which the kernel refuses this one with EPERM and not EEXIST, is
-// passed over the same way.
-func TestDNSRedirect_ProbeNameOwned(t *testing.T) {
-	enterNetns(t)
-	requireOwnedTables(t)
-	holder, err := installTable(familyInet, probeTable, nftTableFOwner, nil)
+	conn, err := installTable(familyIP, RedirectTable, 0, nil)
 	require.NoError(t, err)
-	defer holder.Close()
+	defer conn.Close()
+	refused, err := chainMsgs(familyIP, RedirectTable, ownZoneChain(0xff))
+	require.NoError(t, err)
+	require.Len(t, refused, 3, "a chain and two rules: more answers than the one transact stops at")
+	require.ErrorIs(t, transactKeep(conn, refused), unix.EOPNOTSUPP)
+	require.Empty(t, redirectRules(t), "a refused transaction changes nothing")
 
-	r := NewDNSRedirect(discardLogger())
-	require.NoError(t, r.Install(RedirectSpec{IPv6: true}), "a taken name must not cost the redirect")
-	t.Cleanup(func() { _ = r.Teardown() })
-	require.NoError(t, r.zoneRefused, "a taken name must not be taken for a kernel without zones")
-	require.Equal(t, 2, redirectRules(t)["inet rawoutput"])
-	require.Equal(t, []string{"inet"}, tablesNamed(t, probeTable), "the other socket's table must stand")
-	require.Empty(t, tablesNamed(t, probeTableOwn()), "asking under the other name must leave nothing in place")
-}
-
-// TestDNSRedirect_ProbeNamesTaken: with both names taken the kernel cannot
-// be asked, which is neither its refusing the zone nor its refusing the
-// family. The install fails and says which tables are in the way, no
-// redirect goes in without the zone or for IPv4 alone, and both tables
-// stand as they were.
-func TestDNSRedirect_ProbeNamesTaken(t *testing.T) {
-	enterNetns(t)
-	names := []string{probeTable, probeTableOwn()}
-	for _, name := range names {
-		addForeignTable(t, nftables.TableFamilyINet, name)
-	}
-	r := NewDNSRedirect(discardLogger())
-	err := r.Install(RedirectSpec{IPv6: true})
-	t.Cleanup(func() { _ = r.Teardown() })
-	require.ErrorIs(t, err, unix.EEXIST)
-	require.ErrorIs(t, err, errProbeTable)
-	for _, name := range names {
-		require.ErrorContains(t, err, " "+name+" ")
-		require.Equal(t, map[string]int{"inet theirs": 1}, tableRules(t, name), "%s must stand as it was", name)
-	}
-	require.Nil(t, r.IPv6Refused(), "a taken name must not be taken for a kernel without inet tables")
-	require.Empty(t, tablesNamed(t, RedirectTable), "no redirect may go in where the kernel could not be asked")
+	del, err := delTableMsg(familyIP, RedirectTable)
+	require.NoError(t, err)
+	require.NoError(t, transact(conn, []netlink.Message{del}), "the next transaction must read its own answer")
+	require.ErrorIs(t, deleteTable(familyIP, RedirectTable), unix.ENOENT, "and the table is gone")
 }

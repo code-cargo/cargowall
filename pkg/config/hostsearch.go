@@ -67,8 +67,12 @@ func (cm *Manager) IsHostSearchSuffix(suffix string) bool {
 	return slices.Contains(cm.hostSearchDomains, "."+strings.ToLower(strings.Trim(suffix, ".")))
 }
 
-// specialUseSuffixes are on the PSL but can never be registered, so
-// stripping them is safe: home.arpa (RFC 8375; pfSense's default domain).
+// specialUseSuffixes are on the PSL but can never be registered, so they
+// are not public suffixes to either search list: stripping one from the
+// host's list is safe, and an operator may list one as a search domain
+// (classifySearchDomain), whose hosts are named directly under it with no
+// narrower suffix to list instead. home.arpa (RFC 8375): the special-use
+// domain for home networks, and pfSense's default domain.
 var specialUseSuffixes = map[string]bool{"home.arpa": true}
 
 // isPublicSuffix reports whether a bare suffix is a public suffix. Stripping

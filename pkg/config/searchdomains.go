@@ -119,7 +119,9 @@ func normalizeSearchDomains(domains []string) []string {
 //     the 2-label hygiene but would bypass DNS filtering for huge swaths of
 //     the public internet. Private internal suffixes like ".compute.internal"
 //     are accepted because they extend beyond the PSL entry (".internal" is
-//     on the PSL as a private-use TLD).
+//     on the PSL as a private-use TLD). A special-use suffix that is on the
+//     PSL but can never be registered (specialUseSuffixes: home.arpa) is
+//     not refused: it is the one list the host search list uses too.
 //  3. Kubernetes suffixes: the three default K8s search suffixes are
 //     always-active for stripping (see kubernetesSearchDomains) but
 //     intentionally NOT bypass-eligible. Adding them as a user search
@@ -177,8 +179,9 @@ func classifySearchDomain(d string) (searchDomainClass, error) {
 	}
 	// publicsuffix.PublicSuffix returns the longest known public suffix
 	// for the input. If the user's suffix IS that public suffix, they're
-	// trying to use a TLD-equivalent as a bypass — reject.
-	if eTLD, _ := publicsuffix.PublicSuffix(bare); eTLD == bare {
+	// trying to use a TLD-equivalent as a bypass — reject, unless nobody
+	// can register a name under it.
+	if eTLD, _ := publicsuffix.PublicSuffix(bare); eTLD == bare && !specialUseSuffixes[bare] {
 		return searchDomainPublicSuffix, fmt.Errorf("search domain %q is a public suffix (per Mozilla PSL); use a more specific private suffix", d)
 	}
 	return searchDomainOK, nil

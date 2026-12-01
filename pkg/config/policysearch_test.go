@@ -92,7 +92,7 @@ func TestLoadConfigFromCargoWall_OnlySearchDomainInvalid(t *testing.T) {
 func TestLoadConfigFromCargoWall_SearchDomainDropClasses(t *testing.T) {
 	refused := []struct{ domain, reason string }{
 		{"corp", "a single label"},
-		{"home.arpa", "a public suffix"},
+		{"github.io", "a public suffix"},
 		{"co.uk", "a public suffix"},
 		{"", "empty"},
 		{"bad_label.example.com", "a character outside a-z, 0-9 and hyphen"},
@@ -134,11 +134,11 @@ func TestLoadConfigFromCargoWall_SearchDomainDropClasses(t *testing.T) {
 		logs := captureLogs(t)
 		cm := NewConfigManager()
 		require.NoError(t, cm.LoadConfigFromCargoWall(enforcingPolicy(
-			"corp", "home.arpa", "co.uk", "svc.cluster.local", ".compute.internal")))
+			"corp", "github.io", "co.uk", "svc.cluster.local", ".compute.internal")))
 		assert.Equal(t, []string{".compute.internal"}, cm.GetSearchDomains())
 		ws := warns(*logs)
 		require.Len(t, ws, 1, "one Warn covers every refused entry")
-		for _, d := range []string{`\"corp\": a single label`, `\"home.arpa\": a public suffix`, `\"co.uk\": a public suffix`} {
+		for _, d := range []string{`\"corp\": a single label`, `\"github.io\": a public suffix`, `\"co.uk\": a public suffix`} {
 			assert.Contains(t, ws[0], d)
 		}
 		assert.Contains(t, ws[0], "count=3")
@@ -149,7 +149,7 @@ func TestLoadConfigFromCargoWall_SearchDomainDropClasses(t *testing.T) {
 // The operator of one run writes the local file and the environment, so a
 // bad entry there still stops the load, on the first invalid entry.
 func TestLocalAndEnvSearchDomainsStillFailOnInvalid(t *testing.T) {
-	for _, d := range []string{"corp", "home.arpa", "co.uk", "svc.cluster.local"} {
+	for _, d := range []string{"corp", "github.io", "co.uk", "svc.cluster.local"} {
 		t.Run(d, func(t *testing.T) {
 			cm := NewConfigManager()
 			err := cm.LoadConfig(writeJSONConfig(t,
@@ -163,6 +163,37 @@ func TestLocalAndEnvSearchDomainsStillFailOnInvalid(t *testing.T) {
 			require.Error(t, err, "environment")
 			assert.Contains(t, err.Error(), "CARGOWALL_SEARCH_DOMAINS")
 			assert.Contains(t, err.Error(), `".`+d+`"`, "the error names the offending entry")
+		})
+	}
+}
+
+// home.arpa is on the PSL, but nobody can register a name under it (RFC
+// 8375), and a home network's hosts are named directly under it: every
+// loader accepts it as a search domain, and a name under it too.
+func TestHomeArpaSearchDomainAccepted(t *testing.T) {
+	for _, d := range []string{"home.arpa", ".Home.Arpa.", "lab.home.arpa"} {
+		want := normalizeSearchDomain(d)
+		t.Run(d, func(t *testing.T) {
+			class, err := classifySearchDomain(want)
+			require.NoError(t, err)
+			assert.Equal(t, searchDomainOK, class)
+
+			cm := NewConfigManager()
+			require.NoError(t, cm.LoadConfig(writeJSONConfig(t,
+				`{"defaultAction": "deny", "searchDomains": [".compute.internal", "`+d+`"]}`)), "local file")
+			assert.Contains(t, cm.GetSearchDomains(), want, "local file")
+
+			clearOtherCargowallEnv(t)
+			t.Setenv("CARGOWALL_SEARCH_DOMAINS", ".compute.internal,"+d)
+			cm = NewConfigManager()
+			require.NoError(t, cm.LoadFromEnv(), "environment")
+			assert.Contains(t, cm.GetSearchDomains(), want, "environment")
+
+			logs := captureLogs(t)
+			cm = NewConfigManager()
+			require.NoError(t, cm.LoadConfigFromCargoWall(enforcingPolicy(d, ".compute.internal")))
+			assert.ElementsMatch(t, []string{want, ".compute.internal"}, cm.GetSearchDomains(), "CodeCargo policy")
+			assert.Empty(t, warns(*logs), "nothing dropped")
 		})
 	}
 }

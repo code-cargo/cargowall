@@ -237,8 +237,10 @@ func ctTracked() []expr.Any { return ctState(expr.CtStateBitUNTRACKED, expr.CmpO
 // that runs ahead of conntrack, and there it tracks even a packet a notrack
 // had exempted, so a rule that must leave those alone matches ctTracked
 // first. On a packet an earlier chain has already given a zone it does
-// nothing: that zone stands. key is NFT_CT_ZONE; a test passes one the kernel refuses, to stand
-// in for a kernel built without conntrack zones.
+// nothing: that zone stands. key is NFT_CT_ZONE in the redirect's rules. The
+// question put to the kernel first (statementRefused) passes the redirect's
+// zoneKey, which a test sets to one the kernel refuses, to stand in for a
+// kernel built without conntrack zones.
 func ctOriginalZone(key expr.CtKey, zone uint16) []expr.Any {
 	return []expr.Any{
 		&expr.Immediate{Register: 1, Data: binaryutil.NativeEndian.PutUint16(zone)},
@@ -283,13 +285,10 @@ func marshalExpr(fam tableFamily, e expr.Any) ([]byte, error) {
 	})
 }
 
-// redirectChain is one chain of a table, the redirect's or a guard's, and
-// its rules, in order: a base chain, or when hookless a regular one, which
-// no hook runs. Only a chain that says so is hookless: a base chain missing
-// its kind is refused by the kernel, not installed where nothing runs it.
+// redirectChain is one base chain of a table, the redirect's or a guard's,
+// and its rules, in order.
 type redirectChain struct {
 	name     string
-	hookless bool   // a regular chain: kind, hook and priority unused
 	kind     string // nft chain type: "nat" or "filter"
 	hook     uint32 // NF_INET_*
 	priority int32
@@ -333,9 +332,6 @@ func chainMsgs(fam tableFamily, table string, c redirectChain) ([]netlink.Messag
 	chain, err := nftMsg(fam, unix.NFT_MSG_NEWCHAIN, netlink.Create, func(ae *netlink.AttributeEncoder) {
 		ae.String(unix.NFTA_CHAIN_TABLE, table)
 		ae.String(unix.NFTA_CHAIN_NAME, c.name)
-		if c.hookless {
-			return
-		}
 		ae.Nested(unix.NFTA_CHAIN_HOOK, func(hook *netlink.AttributeEncoder) error {
 			hook.Uint32(unix.NFTA_HOOK_HOOKNUM, c.hook)
 			hook.Uint32(unix.NFTA_HOOK_PRIORITY, uint32(c.priority))
@@ -348,26 +344,31 @@ func chainMsgs(fam tableFamily, table string, c redirectChain) ([]netlink.Messag
 	}
 	msgs := []netlink.Message{chain}
 	for i, exprs := range c.rules {
-		rule, err := nftMsg(fam, unix.NFT_MSG_NEWRULE, netlink.Create|netlink.Append, func(ae *netlink.AttributeEncoder) {
-			ae.String(unix.NFTA_RULE_TABLE, table)
-			ae.String(unix.NFTA_RULE_CHAIN, c.name)
-			ae.Nested(unix.NFTA_RULE_EXPRESSIONS, func(list *netlink.AttributeEncoder) error {
-				for _, e := range exprs {
-					b, err := marshalExpr(fam, e)
-					if err != nil {
-						return err
-					}
-					list.Bytes(netlink.Nested|unix.NFTA_LIST_ELEM, b)
-				}
-				return nil
-			})
-		})
+		rule, err := ruleMsg(fam, table, c.name, exprs)
 		if err != nil {
 			return nil, fmt.Errorf("chain %s rule %d: %w", c.name, i, err)
 		}
 		msgs = append(msgs, rule)
 	}
 	return msgs, nil
+}
+
+// ruleMsg is a rule made of exprs, appended to chain of table.
+func ruleMsg(fam tableFamily, table, chain string, exprs []expr.Any) (netlink.Message, error) {
+	return nftMsg(fam, unix.NFT_MSG_NEWRULE, netlink.Create|netlink.Append, func(ae *netlink.AttributeEncoder) {
+		ae.String(unix.NFTA_RULE_TABLE, table)
+		ae.String(unix.NFTA_RULE_CHAIN, chain)
+		ae.Nested(unix.NFTA_RULE_EXPRESSIONS, func(list *netlink.AttributeEncoder) error {
+			for _, e := range exprs {
+				b, err := marshalExpr(fam, e)
+				if err != nil {
+					return err
+				}
+				list.Bytes(netlink.Nested|unix.NFTA_LIST_ELEM, b)
+			}
+			return nil
+		})
+	})
 }
 
 // transact sends msgs as one nf_tables transaction, which the kernel

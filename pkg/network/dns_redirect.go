@@ -189,7 +189,7 @@ func HostIPv6() bool {
 // there the proxy's own queries share whatever the host's zone holds, as
 // they did before this chain existed. The mark is matched first, since the
 // chain sees every packet the machine sends and almost none carries it. The
-// chain is left out (ownZone nil) on a kernel that refuses the statement.
+// chain is left out (ownZone false) on a kernel that refuses the statement.
 //
 // input, a filter hook: an inbound sport-53 packet off loopback must not
 // CREATE a flow. A reply racing the conntrack flush would re-create it
@@ -215,7 +215,7 @@ func HostIPv6() bool {
 // IPv6 rule either. The container listeners' addresses are guarded by
 // tables of their own, which come and go with the addresses whether or not
 // the redirect is in place (see guardChains).
-func redirectChains(ipv6 bool, container containerListeners, ownZone []expr.Any) []redirectChain {
+func redirectChains(ipv6 bool, container containerListeners, ownZone bool) []redirectChain {
 	var v4, v6 []expr.Any
 	if ipv6 {
 		v4, v6 = nfproto(unix.NFPROTO_IPV4), nfproto(unix.NFPROTO_IPV6)
@@ -272,11 +272,12 @@ func redirectChains(ipv6 bool, container containerListeners, ownZone []expr.Any)
 		chains = append(chains,
 			redirectChain{name: "prerouting", kind: "nat", hook: unix.NF_INET_PRE_ROUTING, priority: natPriority, rules: prerouting})
 	}
-	if ownZone != nil {
+	if ownZone {
+		zone := ctOriginalZone(expr.CtKeyZONE, DNSProxyCtZone)
 		chains = append(chains, redirectChain{
 			name: "rawoutput", kind: "filter", hook: unix.NF_INET_LOCAL_OUT, priority: rawPriority,
 			rules: udpAndTCP(func(proto []expr.Any) []expr.Any {
-				return slices.Concat(markIs(DNSProxyFWMark), proto, port(dstPort, 53), ctTracked(), ownZone)
+				return slices.Concat(markIs(DNSProxyFWMark), proto, port(dstPort, 53), ctTracked(), zone)
 			}),
 		})
 	}
@@ -365,7 +366,9 @@ func NewDNSRedirect(logger *slog.Logger) *DNSRedirect {
 // the ip table fails the same way, that is the error returned. And a kernel
 // that will not take the statement that sets the proxy's own queries' zone,
 // as one built without conntrack zones will not, gets the table without it
-// and a warning (see installOwned).
+// and a warning (see installOwned). Asking it that needs a table of its
+// own for a moment; when neither of its names is free, Install fails, in
+// whichever family, since that says nothing of what the kernel takes.
 func (r *DNSRedirect) Install(spec RedirectSpec) error {
 	var container containerListeners
 	if a := spec.ContainerIPv4; a.IsValid() {
@@ -398,7 +401,8 @@ func (r *DNSRedirect) Install(spec RedirectSpec) error {
 		}
 	}
 	conn, owned, err := r.installFamily(fam, ipv6, container)
-	if err != nil && ipv6 && !errors.Is(err, unix.EPERM) && !errors.Is(err, errLeftover) {
+	if err != nil && ipv6 && !errors.Is(err, unix.EPERM) && !errors.Is(err, errLeftover) &&
+		!errors.Is(err, errProbeTable) {
 		r.ipv6Refused = err
 		fam, ipv6 = familyIP, false
 		conn, owned, err = r.installFamily(fam, ipv6, container)
@@ -484,15 +488,16 @@ func (r *DNSRedirect) installFamily(fam tableFamily, ipv6 bool, container contai
 // kernel is asked about the statement first, on its own (statementRefused),
 // so that nothing else about the install is taken for its refusal, and the
 // table still goes in as one transaction. A refusal costs only the zone:
-// the table goes in as it did before there was one, with a warning.
+// the table goes in as it did before there was one, with a warning. A
+// question that could not be put for want of a table to put it in is no
+// refusal: it fails the install.
 func (r *DNSRedirect) installOwned(fam tableFamily, ipv6 bool, container containerListeners) (*netlink.Conn, bool, error) {
-	zone := ctOriginalZone(r.zoneKey, DNSProxyCtZone)
-	zoneRefused := statementRefused(fam, zone)
-	if zoneRefused != nil {
-		zone = nil
+	zoneRefused, err := statementRefused(fam, ctOriginalZone(r.zoneKey, DNSProxyCtZone))
+	if err != nil {
+		return nil, false, err
 	}
 	var chains []netlink.Message
-	for _, c := range redirectChains(ipv6, container, zone) {
+	for _, c := range redirectChains(ipv6, container, zoneRefused == nil) {
 		msgs, err := chainMsgs(fam, RedirectTable, c)
 		if err != nil {
 			return nil, false, fmt.Errorf("nftables: %w", err)
@@ -527,23 +532,53 @@ func (r *DNSRedirect) installOwned(fam tableFamily, ipv6 bool, container contain
 }
 
 // probeTable is the table statementRefused makes and deletes in one
-// transaction.
+// transaction, and probeTableOwn the name it uses when that one is taken:
+// one no other process would pick.
 const probeTable = RedirectTable + "-probe"
 
+func probeTableOwn() string { return fmt.Sprintf("%s-%d", probeTable, os.Getpid()) }
+
+// errProbeTable marks a failure to make the table the kernel is asked
+// through, which says nothing of what the kernel takes.
+var errProbeTable = errors.New("probe table")
+
 // statementRefused asks the kernel whether it takes a rule made of exprs in
-// a table of family fam, and returns its refusal: nil when it takes it. One
-// transaction makes a table, a chain no hook runs, and the rule, and deletes
-// the table, so nothing is ever in place whatever the answer. It runs on a
-// socket of its own, since a refused batch leaves answers queued. A kernel
-// that cannot be asked, for want of the family or of nf_tables, refuses
-// here as it then refuses the install. A question that could not be sent or
-// answered counts as a refusal too: the caller goes on without what it
-// asked about, and reports the error as it is.
-func statementRefused(fam tableFamily, exprs []expr.Any) error {
-	create, errCreate := newTableMsg(fam, probeTable, 0)
-	rule, errRule := chainMsgs(fam, probeTable, redirectChain{name: "probe", hookless: true, rules: [][]expr.Any{exprs}})
-	del, errDel := delTableMsg(fam, probeTable)
-	if err := errors.Join(errCreate, errRule, errDel); err != nil {
+// a table of family fam. refused is its refusal, nil when it takes the
+// rule. A kernel that cannot be asked, for want of the family or of
+// nf_tables, refuses here as it then refuses the install, and a question
+// that could not be sent or answered counts as a refusal too: the caller
+// goes on without what it asked about, and reports the error as it is.
+//
+// The question needs a table (probeMsgs), and that table is this
+// transaction's alone: a table already standing under its name is not
+// touched, whoever made it, and its name being taken is not the kernel's
+// answer. The kernel says so with EEXIST for a table no socket owns and
+// EPERM for one another socket does, which is also what it tells a socket
+// with no CAP_NET_ADMIN. The question is then put once more under
+// probeTableOwn, and err, which fails the install, is that name being
+// refused the same way.
+func statementRefused(fam tableFamily, exprs []expr.Any) (refused, err error) {
+	names := []string{probeTable, probeTableOwn()}
+	for _, name := range names {
+		refused = askStatement(fam, name, exprs)
+		if !errors.Is(refused, unix.EEXIST) && !errors.Is(refused, unix.EPERM) {
+			return refused, nil
+		}
+	}
+	hint := installHint(refused)
+	if errors.Is(refused, unix.EEXIST) {
+		hint = " (tables of those names stand that are not this cargowall's; remove them with nft delete table)"
+	}
+	return nil, fmt.Errorf("nftables: asking the kernel about conntrack zones: no %w %s %s or %s could be made: %w%s",
+		errProbeTable, fam, names[0], names[1], refused, hint)
+}
+
+// askStatement puts statementRefused's question through a table named
+// table, on a socket of its own, since a refused batch leaves answers
+// queued, and returns the kernel's answer to it.
+func askStatement(fam tableFamily, table string, exprs []expr.Any) error {
+	msgs, err := probeMsgs(fam, table, exprs)
+	if err != nil {
 		return err
 	}
 	conn, err := netlink.Dial(unix.NETLINK_NETFILTER, nil)
@@ -551,7 +586,31 @@ func statementRefused(fam tableFamily, exprs []expr.Any) error {
 		return err
 	}
 	defer conn.Close()
-	return transact(conn, slices.Concat([]netlink.Message{create}, rule, []netlink.Message{del}))
+	return transact(conn, msgs)
+}
+
+// probeMsgs is one transaction that makes table, a chain in it that no hook
+// runs, and a rule of exprs there, and deletes the table: nothing is in
+// place afterwards whatever the kernel answers. The table is made
+// exclusively (NLM_F_EXCL), so where one of that name stands the
+// transaction fails as a whole and that table stays as it was. Without the
+// flag the kernel takes the request for an update of that table, and the
+// delete that follows would then remove it.
+func probeMsgs(fam tableFamily, table string, exprs []expr.Any) ([]netlink.Message, error) {
+	create, errCreate := nftMsg(fam, unix.NFT_MSG_NEWTABLE, netlink.Create|netlink.Excl, func(ae *netlink.AttributeEncoder) {
+		ae.String(unix.NFTA_TABLE_NAME, table)
+	})
+	const chainName = "probe"
+	chain, errChain := nftMsg(fam, unix.NFT_MSG_NEWCHAIN, netlink.Create, func(ae *netlink.AttributeEncoder) {
+		ae.String(unix.NFTA_CHAIN_TABLE, table)
+		ae.String(unix.NFTA_CHAIN_NAME, chainName)
+	})
+	rule, errRule := ruleMsg(fam, table, chainName, exprs)
+	del, errDel := delTableMsg(fam, table)
+	if err := errors.Join(errCreate, errChain, errRule, errDel); err != nil {
+		return nil, err
+	}
+	return []netlink.Message{create, chain, rule, del}, nil
 }
 
 // installOwnedTable installs table of family fam with chains (installTable),

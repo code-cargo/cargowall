@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"log/slog"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/google/nftables"
@@ -234,4 +235,105 @@ func TestDNSRedirect_OwnZoneRefused(t *testing.T) {
 	query(t, "10.53.0.2:53", "marked", true)
 	got, _ = received(t, proxy, absent)
 	require.Empty(t, got, "without the zone the proxy's own query still leaves")
+}
+
+// tablesNamed is the families that hold a table called name, sorted.
+func tablesNamed(t *testing.T, name string) []string {
+	t.Helper()
+	conn, err := nftables.New()
+	require.NoError(t, err)
+	tables, err := conn.ListTables()
+	require.NoError(t, err)
+	var fams []string
+	for _, table := range tables {
+		if table.Name == name {
+			fams = append(fams, tableFamily(table.Family).String())
+		}
+	}
+	slices.Sort(fams)
+	return fams
+}
+
+// addForeignTable makes a table called name in family fam that no socket
+// owns, with a chain no hook runs and one rule in it: another program's.
+func addForeignTable(t *testing.T, fam nftables.TableFamily, name string) {
+	t.Helper()
+	conn, err := nftables.New()
+	require.NoError(t, err)
+	table := conn.AddTable(&nftables.Table{Family: fam, Name: name})
+	chain := conn.AddChain(&nftables.Chain{Name: "theirs", Table: table})
+	conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: []expr.Any{&expr.Verdict{Kind: expr.VerdictReturn}}})
+	require.NoError(t, conn.Flush())
+}
+
+// TestDNSRedirect_ProbeNameTaken: a table already standing under the name
+// the zone question is put through is not the redirect's to touch, and its
+// standing there is not the kernel's answer. With one no socket owns, a
+// chain and a rule in it, in each family an install uses, the install
+// leaves it as it was, puts the question under this process's own name,
+// which leaves nothing, and the redirect has its zone.
+func TestDNSRedirect_ProbeNameTaken(t *testing.T) {
+	enterNetns(t)
+	addForeignTable(t, nftables.TableFamilyINet, probeTable)
+	addForeignTable(t, nftables.TableFamilyIPv4, probeTable)
+	theirs := map[string]int{"inet theirs": 1, "ip theirs": 1}
+	require.Equal(t, theirs, tableRules(t, probeTable))
+
+	for _, ipv6 := range []bool{true, false} {
+		fam := "ip"
+		if ipv6 {
+			fam = "inet"
+		}
+		r := NewDNSRedirect(discardLogger())
+		require.NoError(t, r.Install(RedirectSpec{IPv6: ipv6}), "%s: a taken name must not cost the redirect", fam)
+		require.NoError(t, r.zoneRefused, "%s: a taken name must not be taken for a kernel without zones", fam)
+		require.Equal(t, 2, redirectRules(t)[fam+" rawoutput"], "%s: the zone's chain", fam)
+		require.Equal(t, theirs, tableRules(t, probeTable), "%s: the table already there must stand as it was", fam)
+		require.Equal(t, []string{"inet", "ip"}, tablesNamed(t, probeTable))
+		require.Empty(t, tablesNamed(t, probeTableOwn()), "%s: asking under the other name must leave nothing in place", fam)
+		require.NoError(t, r.Teardown())
+	}
+}
+
+// TestDNSRedirect_ProbeNameOwned: a table another socket owns under that
+// name, which the kernel refuses this one with EPERM and not EEXIST, is
+// passed over the same way.
+func TestDNSRedirect_ProbeNameOwned(t *testing.T) {
+	enterNetns(t)
+	requireOwnedTables(t)
+	holder, err := installTable(familyInet, probeTable, nftTableFOwner, nil)
+	require.NoError(t, err)
+	defer holder.Close()
+
+	r := NewDNSRedirect(discardLogger())
+	require.NoError(t, r.Install(RedirectSpec{IPv6: true}), "a taken name must not cost the redirect")
+	t.Cleanup(func() { _ = r.Teardown() })
+	require.NoError(t, r.zoneRefused, "a taken name must not be taken for a kernel without zones")
+	require.Equal(t, 2, redirectRules(t)["inet rawoutput"])
+	require.Equal(t, []string{"inet"}, tablesNamed(t, probeTable), "the other socket's table must stand")
+	require.Empty(t, tablesNamed(t, probeTableOwn()), "asking under the other name must leave nothing in place")
+}
+
+// TestDNSRedirect_ProbeNamesTaken: with both names taken the kernel cannot
+// be asked, which is neither its refusing the zone nor its refusing the
+// family. The install fails and says which tables are in the way, no
+// redirect goes in without the zone or for IPv4 alone, and both tables
+// stand as they were.
+func TestDNSRedirect_ProbeNamesTaken(t *testing.T) {
+	enterNetns(t)
+	names := []string{probeTable, probeTableOwn()}
+	for _, name := range names {
+		addForeignTable(t, nftables.TableFamilyINet, name)
+	}
+	r := NewDNSRedirect(discardLogger())
+	err := r.Install(RedirectSpec{IPv6: true})
+	t.Cleanup(func() { _ = r.Teardown() })
+	require.ErrorIs(t, err, unix.EEXIST)
+	require.ErrorIs(t, err, errProbeTable)
+	for _, name := range names {
+		require.ErrorContains(t, err, " "+name+" ")
+		require.Equal(t, map[string]int{"inet theirs": 1}, tableRules(t, name), "%s must stand as it was", name)
+	}
+	require.Nil(t, r.IPv6Refused(), "a taken name must not be taken for a kernel without inet tables")
+	require.Empty(t, tablesNamed(t, RedirectTable), "no redirect may go in where the kernel could not be asked")
 }

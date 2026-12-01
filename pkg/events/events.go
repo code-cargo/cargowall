@@ -18,10 +18,12 @@ package events
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"unsafe"
 
@@ -114,6 +116,21 @@ const BpfEventFlagMidstream = 0x1
 // EVENT_FLAG_STEP_TIER in tcbpf.c.
 const BpfEventFlagStepTier = 0x2
 
+// Flags for what a denied ICMPv4 packet's event says it was. Mirror
+// EVENT_FLAG_ICMP* in tcbpf.c; the detail rides in SrcIp6, which an IPv4
+// event leaves unused (see icmpDetailFromEvent).
+const (
+	BpfEventFlagICMP        = 0x4 // struct icmp_detail is in SrcIp6
+	BpfEventFlagICMPRawSock = 0x8 // its socket is an AF_INET raw ICMP socket, the kernel's own ICMP socket's shape
+)
+
+// icmp_detail.quoted bits (ICMP_QUOTED* in tcbpf.c): which of the quoted
+// packet's fields were read.
+const (
+	icmpQuoted      = 0x1 // its protocol and addresses
+	icmpQuotedPorts = 0x2 // its TCP or UDP ports
+)
+
 // BpfBlockedEvent matches the struct in tcbpf.c
 type BpfBlockedEvent struct {
 	IpVersion   uint8
@@ -165,10 +182,39 @@ func getProtocolName(proto uint8) string {
 
 // IsProtocolBlock reports whether a raw event is the non-TCP/UDP protocol
 // block shape, where dst_port carries the protocol number rather than a port.
+// An ICMPv4 block may carry what the packet was besides, in SrcIp6 behind
+// the BpfEventFlagICMP* bits (icmpDetailFromEvent); the shape is the same.
 // Single source of truth for that encoding: processEvent branches on it and
 // container enrichment keys its origin-record lookup off it.
 func (e *BpfBlockedEvent) IsProtocolBlock() bool {
 	return e.Allowed == 0 && e.SrcPort == 0 && e.DstPort < 256
+}
+
+// icmpDetailFromEvent decodes the ICMP detail cw_tc_egress wrote into an
+// IPv4 protocol block's SrcIp6 (struct icmp_detail in tcbpf.c: type, code,
+// quoted protocol, the quoted bits, quoted source and destination address,
+// quoted source and destination port, all in network byte order). Nil when
+// the event carries none.
+func icmpDetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
+	if e.IpVersion == 6 || e.IpProto != 1 || e.Flags&BpfEventFlagICMP == 0 {
+		return nil
+	}
+	b := e.SrcIp6
+	d := &ICMPDetail{Type: b[0], Code: b[1], Name: icmpName(b[0], b[1])}
+	if b[3]&icmpQuoted != 0 {
+		q := &ICMPQuotedPacket{
+			Protocol: getProtocolName(b[2]),
+			SrcIP:    netip.AddrFrom4([4]byte(b[4:8])).String(),
+			DstIP:    netip.AddrFrom4([4]byte(b[8:12])).String(),
+		}
+		if b[3]&icmpQuotedPorts != 0 {
+			q.PortsRead = true
+			q.SrcPort = binary.BigEndian.Uint16(b[12:14])
+			q.DstPort = binary.BigEndian.Uint16(b[14:16])
+		}
+		d.TriggeredBy = q
+	}
+	return d
 }
 
 // ContainerEnricher adopts container attribution onto a TC event that arrived
@@ -184,7 +230,7 @@ type ContainerEnricher interface {
 // processEvent handles a single blocked/allowed event from the ring buffer.
 func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *NotificationTracker,
 	auditLogger *AuditLogger, fw FirewallUpdater, l7 L7LateRegistrar, logger *slog.Logger,
-	enricher ContainerEnricher,
+	enricher ContainerEnricher, icmpAnswers *ICMPAnswers,
 ) {
 	if len(raw) < int(unsafe.Sizeof(BpfBlockedEvent{})) {
 		return
@@ -207,21 +253,61 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 			(event.DstIp>>8)&0xFF, event.DstIp&0xFF)
 	}
 
-	// The resolve → late-allow → base-audit sequence is shared with the
-	// cgroup hook's ReportVerdict — see prepareOutcome in outcome.go. TC
-	// events are never degraded: this reader already owns the full
-	// preparation cost by design.
-	out, lateAllowed, matchedRule := prepareOutcome(configMgr, fw, l7, logger,
-		event.Allowed == 0, false, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
-		event.Pid, event.StepOrdinal)
-
 	// pid=0 AND ordinal=0 is the no-socket-at-TC signature (NATed container
 	// flows, plus rare map_sock_pid evictions); anything with either field
 	// set was attributed normally and must not be second-guessed.
 	socketless := event.Pid == 0 && event.StepOrdinal == 0
+
+	// The run's posture, read once: the record, or for an unreported ICMP
+	// answer its log line, says whether the datapath dropped this packet.
+	audit := configMgr.IsAuditMode()
+	// What may be the kernel's ICMP answer to inbound traffic, which is not
+	// a denial (ICMPAnswers.kernelAnswer), is decided after enrichment and
+	// before its destination is named: no DNS-cache or reverse lookup for
+	// an event that is discarded.
+	var icmp *ICMPDetail
+	answer := false
+	if event.IsProtocolBlock() {
+		icmp = icmpDetailFromEvent(event)
+		answer = icmpAnswers.kernelAnswer(icmp, event.Flags, socketless)
+	}
+
+	// The base-audit → resolve → late-allow sequence is shared with the
+	// cgroup hook's ReportVerdict (prepareOutcome in outcome.go), here in its
+	// two steps so that enrichment can sit between them for an ICMP answer
+	// candidate. TC events are never degraded: this reader already owns the
+	// full preparation cost by design.
+	denial := event.Allowed == 0
+	out := baseOutcome(denial, audit, srcIP, dstIP, event.SrcPort, event.DstPort, event.IpProto,
+		event.Pid, event.StepOrdinal)
 	out.Audit.jobJudged = socketless
-	if enricher != nil && socketless {
-		enricher.Enrich(&out.Audit, event)
+	enrich := func() {
+		if enricher != nil && socketless {
+			enricher.Enrich(&out.Audit, event)
+		}
+	}
+	var lateAllowed bool
+	var matchedRule string
+	if answer {
+		// Enriched first: it may still name an owner, from the origin
+		// record of a host flow whose map_sock_pid entry was evicted, an
+		// older record. Named only if it does.
+		enrich()
+		if !hasOwner(&out.Audit) {
+			icmpAnswers.report(srcIP, dstIP, func() string {
+				if name := configMgr.LookupHostnameByIP(dstIP); name != "" {
+					return name
+				}
+				return dstIP
+			}, !audit, icmp, logger)
+			return
+		}
+		lateAllowed, matchedRule = resolveOutcome(&out, configMgr, fw, l7, denial, event.IpProto, event.StepOrdinal, logger)
+	} else {
+		// Named, then enriched, as on main: the naming gives the origin
+		// reader time to insert the record of a container's first packet.
+		lateAllowed, matchedRule = resolveOutcome(&out, configMgr, fw, l7, denial, event.IpProto, event.StepOrdinal, logger)
+		enrich()
 	}
 
 	switch {
@@ -245,6 +331,9 @@ func processEvent(raw []byte, configMgr *config.Manager, notificationTracker *No
 		applyDenialOutcome(&out, lateAllowed, matchedRule,
 			event.IsProtocolBlock(), event.DstPort, getProtocolName(uint8(event.DstPort)),
 			event.Flags&BpfEventFlagMidstream != 0)
+		if out.Kind == OutcomeProtocolBlocked {
+			out.Audit.ICMP = icmp
+		}
 	}
 
 	emitOutcome(out, notificationTracker, auditLogger, logger)
@@ -280,7 +369,7 @@ func logConnEvent(logger *slog.Logger, msg string, audit *AuditEvent, attrs ...a
 
 // ProcessBlockedEvents processes blocked connection events. enricher is
 // optional (nil-safe) container attribution — see ContainerEnricher.
-func ProcessBlockedEvents(rd *ringbuf.Reader, configMgr *config.Manager, notificationTracker *NotificationTracker, auditLogger *AuditLogger, fw FirewallUpdater, l7 L7LateRegistrar, logger *slog.Logger, enricher ContainerEnricher) {
+func ProcessBlockedEvents(rd *ringbuf.Reader, configMgr *config.Manager, notificationTracker *NotificationTracker, auditLogger *AuditLogger, fw FirewallUpdater, l7 L7LateRegistrar, logger *slog.Logger, enricher ContainerEnricher, icmpAnswers *ICMPAnswers) {
 	for {
 		record, err := rd.Read()
 		if err != nil {
@@ -291,6 +380,6 @@ func ProcessBlockedEvents(rd *ringbuf.Reader, configMgr *config.Manager, notific
 			continue
 		}
 
-		processEvent(record.RawSample, configMgr, notificationTracker, auditLogger, fw, l7, logger, enricher)
+		processEvent(record.RawSample, configMgr, notificationTracker, auditLogger, fw, l7, logger, enricher, icmpAnswers)
 	}
 }

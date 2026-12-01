@@ -28,12 +28,18 @@ import (
 // TestBpfEventFlagsMatchTcSource pins the blocked_event flag bits decoded
 // here to the EVENT_FLAG_* defines cw_tc_egress sets them from.
 func TestBpfEventFlagsMatchTcSource(t *testing.T) {
-	src, err := os.ReadFile("../../bpf/tcbpf.c")
-	require.NoError(t, err)
-	for name, want := range map[string]uint64{
+	assertFlagsMatchTcSource(t, map[string]uint64{
 		"EVENT_FLAG_MIDSTREAM": BpfEventFlagMidstream,
 		"EVENT_FLAG_STEP_TIER": BpfEventFlagStepTier,
-	} {
+	})
+}
+
+// assertFlagsMatchTcSource checks each Go flag against tcbpf.c's #define.
+func assertFlagsMatchTcSource(t *testing.T, flags map[string]uint64) {
+	t.Helper()
+	src, err := os.ReadFile("../../bpf/tcbpf.c")
+	require.NoError(t, err)
+	for name, want := range flags {
 		m := regexp.MustCompile(`(?m)^#define ` + name + `\s+(0x[0-9A-Fa-f]+|\d+)\b`).FindStringSubmatch(string(src))
 		require.NotNil(t, m, "tcbpf.c must #define %s", name)
 		got, err := strconv.ParseUint(m[1], 0, 64)

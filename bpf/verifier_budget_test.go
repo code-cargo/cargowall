@@ -88,6 +88,9 @@ func TestVerifierBudget(t *testing.T) {
 		prepare func(*ebpf.CollectionSpec) error
 	}{
 		{"tcbpf", LoadTcBpf, nil},
+		// Optional, loaded beside tcbpf on its maps; a rejection there costs
+		// only the ICMP sender's name, but it is measured like the rest.
+		{"sockbpf", LoadSockBpf, nil},
 		// pidns_ino gates the namespace walk; at its zero default the
 		// verifier prunes that code as dead and cw_step_fork would be
 		// under-counted. Set it the way steps.Start does.

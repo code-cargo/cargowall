@@ -160,7 +160,7 @@ flowchart LR
 2. CargoWall attaches **eBPF TC (Traffic Control) egress filters** to the runner's network interface using [cilium/ebpf](https://github.com/cilium/ebpf).
 3. A **local DNS proxy** intercepts DNS queries, resolving hostnames to IPs and dynamically populating the firewall rules.
 4. Outbound packets are matched against an **LPM trie** (longest-prefix match) in kernel space for CIDR and port-based rules.
-5. **Cgroup socket hooks** (`connect4`/`connect6`/`sendmsg4`/`sendmsg6`) track which process (PID) initiated each connection.
+5. **Cgroup socket hooks** (`connect4`/`connect6`/`sendmsg4`/`sendmsg6`, and `sock_create` for ping and raw sockets) track which process (PID) initiated each connection.
 6. Events are delivered to userspace via a **ring buffer** and written to an NDJSON audit log with full process attribution.
 
 CargoWall supports both **audit mode** (log only, no blocking) and **enforce mode** (actively block denied traffic).

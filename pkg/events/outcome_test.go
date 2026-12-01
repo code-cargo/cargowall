@@ -303,7 +303,7 @@ func reportDenial(t *testing.T, hook string, midStream bool, cm *config.Manager,
 		if midStream {
 			ev.Flags |= BpfEventFlagMidstream
 		}
-		processEvent(makeBpfEvent(ev), cm, nt, al, nil, nil, logger, nil)
+		processEvent(makeBpfEvent(ev), cm, nt, al, nil, nil, logger, nil, nil)
 	case "cgroup":
 		rec := verdictRec(true)
 		rec.MidStream = midStream
@@ -424,7 +424,7 @@ func TestEmitOutcome_AuditModeProtocolBlock(t *testing.T) {
 			ev.IpProto = 47 // GRE
 			ev.SrcPort = 0
 			ev.DstPort = 47
-			processEvent(makeBpfEvent(ev), cm, NewNotificationTracker(sm, logger), auditLogger, nil, nil, logger, nil)
+			processEvent(makeBpfEvent(ev), cm, NewNotificationTracker(sm, logger), auditLogger, nil, nil, logger, nil, nil)
 
 			assert.Contains(t, logBuf.String(), `msg="`+tt.wantMsg+`"`)
 			require.Len(t, sink.events, 1)

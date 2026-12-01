@@ -30,6 +30,8 @@ import (
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -tags linux -go-package bpf -cc clang -output-dir bpf OriginBpf bpf/originbpf.c
 // ScopeBpf counts with an atomic add, built for v3 like StepBpf.
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -tags linux -go-package bpf -cc clang -cflags -mcpu=v3 -output-dir bpf ScopeBpf bpf/scopebpf.c
+// SockBpf names the owners of ping and raw sockets; optional, loaded on tcbpf's maps.
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -tags linux -go-package bpf -cc clang -output-dir bpf SockBpf bpf/sockbpf.c
 
 var version = "dev"
 

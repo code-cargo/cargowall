@@ -206,7 +206,7 @@ func processBuilderSYN(t *testing.T, cm *config.Manager, fw *mockFirewallUpdater
 	if allowed {
 		ev.Allowed = 1
 	}
-	processEvent(makeBpfEvent(ev), cm, nil, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(makeBpfEvent(ev), cm, nil, auditLogger, fw, nil, newTestLogger(), nil, nil)
 	require.Len(t, sink.events, 1)
 	return sink.events[0]
 }
@@ -401,7 +401,7 @@ func TestProcessEvent_ForgedPTRDoesNotLateAllow(t *testing.T) {
 				processEvent(makeBpfEvent(BpfBlockedEvent{
 					IpVersion: 4, IpProto: unix.IPPROTO_TCP,
 					SrcIp: ipv4ToUint32("10.1.0.5"), DstIp: ipv4ToUint32(attackerIP), SrcPort: 40001, DstPort: 443,
-				}), cm, nil, auditLogger, fw, nil, newTestLogger(), nil)
+				}), cm, nil, auditLogger, fw, nil, newTestLogger(), nil, nil)
 			}
 			reverseDNSRetries.wait()
 

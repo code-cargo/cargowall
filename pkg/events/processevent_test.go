@@ -113,7 +113,7 @@ func TestProcessEvent_IPv4BlockedTCP(t *testing.T) {
 	// Reset reverse DNS cache to avoid cross-test pollution
 	reverseDNS.reset()
 
-	processEvent(raw, cm, tracker, auditLogger, nil, nil, newTestLogger(), nil)
+	processEvent(raw, cm, tracker, auditLogger, nil, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -147,7 +147,7 @@ func TestProcessEvent_IPv4AllowedTCP(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -178,7 +178,7 @@ func TestProcessEvent_ProtocolBlocked(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, tracker, auditLogger, nil, nil, newTestLogger(), nil)
+	processEvent(raw, cm, tracker, auditLogger, nil, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -209,7 +209,7 @@ func TestProcessEvent_LateResolvedIPAddedToFirewall(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, nil, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, nil, fw, nil, newTestLogger(), nil, nil)
 
 	require.Len(t, fw.addedIPs, 1)
 	assert.Equal(t, config.ActionAllow, fw.addedIPs[0].action)
@@ -243,7 +243,7 @@ func TestProcessEvent_LateResolvedIPInheritsRulePorts(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, nil, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, nil, fw, nil, newTestLogger(), nil, nil)
 
 	require.Len(t, fw.addedIPs, 1)
 	assert.Equal(t, config.ActionAllow, fw.addedIPs[0].action)
@@ -280,7 +280,7 @@ func TestProcessEvent_LateResolvedIPv6InheritsRulePorts(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, nil, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, nil, fw, nil, newTestLogger(), nil, nil)
 
 	require.Len(t, fw.addedIPs, 1)
 	assert.Equal(t, config.ActionAllow, fw.addedIPs[0].action)
@@ -321,7 +321,7 @@ func TestProcessEvent_LateResolvedEmitsLateAllowedAudit(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -375,7 +375,7 @@ func TestProcessEvent_LateResolvedMatchedRuleIsRulePatternNotHostname(t *testing
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -418,7 +418,7 @@ func TestProcessEvent_BlockedNoMatchStillLogsBlocked(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	require.Empty(t, fw.addedIPs, "late-add must not fire when no allow rule matches")
 
@@ -463,7 +463,7 @@ func TestProcessEvent_CNAMEDerivedAttributesToOrigin(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -513,7 +513,7 @@ func TestProcessEvent_CNAMEDerivedBlockedAttributesToOrigin(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -563,7 +563,7 @@ func TestProcessEvent_LateResolvedDstPortNotInRulePortsStaysBlocked(t *testing.T
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	// AddIP still fires (so future port-443 retries succeed), but this
 	// connection's audit/notification must reflect the genuine block.
@@ -610,7 +610,7 @@ func TestProcessEvent_LateResolvedUDPEventNotAllowedByTCPRule(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -654,7 +654,7 @@ func TestProcessEvent_LateResolvedTCPEventAllowedByTCPRule(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -696,7 +696,7 @@ func TestProcessEvent_LateResolvedTCPEventAllowedByProtocolAllRule(t *testing.T)
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, tracker, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -732,7 +732,7 @@ func TestProcessEvent_IPv6Event(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -745,7 +745,7 @@ func TestProcessEvent_TooShortBuffer(t *testing.T) {
 	require.NoError(t, cm.LoadConfigFromRules(nil, config.ActionDeny))
 
 	// Should not panic — processEvent should return early for short buffers
-	processEvent([]byte{0x04}, cm, nil, nil, nil, nil, newTestLogger(), nil)
+	processEvent([]byte{0x04}, cm, nil, nil, nil, nil, newTestLogger(), nil, nil)
 }
 
 func TestProcessEvent_AutoAllowedType(t *testing.T) {
@@ -771,7 +771,7 @@ func TestProcessEvent_AutoAllowedType(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -805,7 +805,7 @@ func TestProcessEvent_NoAutoAllowedTypeForUserRule(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -838,7 +838,7 @@ func TestProcessEvent_MidStreamBlocked(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, nil, nil, newTestLogger(), nil, nil)
 
 	events := readAuditEvents(t, auditPath)
 	require.Len(t, events, 1)
@@ -879,7 +879,7 @@ func TestProcessEvent_MidStreamLateAllowFires(t *testing.T) {
 
 	reverseDNS.reset()
 
-	processEvent(raw, cm, nil, auditLogger, fw, nil, newTestLogger(), nil)
+	processEvent(raw, cm, nil, auditLogger, fw, nil, newTestLogger(), nil, nil)
 
 	require.Len(t, fw.addedIPs, 1)
 	assert.Equal(t, config.ActionAllow, fw.addedIPs[0].action)

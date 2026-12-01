@@ -347,6 +347,7 @@ func emitOutcome(o Outcome, notificationTracker *NotificationTracker,
 		audit.DstPort = 0 // the wire field carried a protocol number, not a port
 		msg = deniedMsg("Protocol", o.Enforced, false)
 		attrs = append(attrs, "protocol", audit.Protocol, "protocol_num", o.ProtocolNum)
+		attrs = append(attrs, icmpLogAttrs(audit.ICMP)...)
 
 	case OutcomeWouldBlock:
 		// Explicit flags: LogEvent skips normalization for this type, so no
@@ -431,11 +432,13 @@ func applyDenialOutcome(out *Outcome, lateAllowed bool, matchedRule string,
 // writes — the audit record goes out with the bare IP, because it is the
 // one artifact an enforced drop must never lose.
 //
-// denial is also where Outcome.Enforced comes from, and the only place the
-// run's posture is read: in audit mode both datapaths pass the packet and
-// report the denial anyway (tcbpf.c's check_audit_or_block, originbpf.c's
-// verdict_action), so a denial there enforced nothing. config.Manager is
-// that posture's single authority — the same value seeds the BPF audit map
+// denial and audit are where Outcome.Enforced comes from. audit is the
+// run's posture, which the caller reads once per event and passes in, so
+// that anything else it decides on the posture agrees with the record: in
+// audit mode both datapaths pass the packet and report the denial anyway
+// (tcbpf.c's check_audit_or_block, originbpf.c's verdict_action), so a
+// denial there enforced nothing. config.Manager is that posture's single
+// authority — the same value seeds the BPF audit map
 // at startup and on every reload, and the DNS proxy reads it for its own
 // would-block wording. The cgroup hook's denial is already the datapath
 // fact (verdict_label only labels a Block under enforce && !audit, and
@@ -450,42 +453,56 @@ func applyDenialOutcome(out *Outcome, lateAllowed bool, matchedRule string,
 // process name is looked up from /proc since bpf_get_current_comm is
 // unavailable in TC programs.)
 func prepareOutcome(configMgr *config.Manager, fw FirewallUpdater, l7 L7LateRegistrar, logger *slog.Logger,
-	denial, degraded bool, srcIP, dstIP string, srcPort, dstPort uint16, proto uint8,
+	denial, degraded, audit bool, srcIP, dstIP string, srcPort, dstPort uint16, proto uint8,
 	pid, ordinal uint32,
 ) (out Outcome, lateAllowed bool, matchedRule string) {
-	var hostname string
-	var cnameChain []string
+	out = baseOutcome(denial, audit, srcIP, dstIP, srcPort, dstPort, proto, pid, ordinal)
 	if !degraded {
-		hostname, cnameChain = resolveDestination(configMgr, dstIP, denial, logger)
-		if denial {
-			lateAllowed, matchedRule = tryLateAllow(configMgr, fw, l7, hostname, dstIP,
-				dstPort, proto, ordinal, logger)
-		}
+		lateAllowed, matchedRule = resolveOutcome(&out, configMgr, fw, l7, denial, proto, ordinal, logger)
 	}
+	return out, lateAllowed, matchedRule
+}
 
-	displayHostname := hostname
-	if displayHostname == "" {
-		displayHostname = dstIP
-	}
-
-	out = Outcome{
+// baseOutcome is prepareOutcome's record before its destination is named:
+// the addresses, ports and identity the event carried, and whether the
+// datapath enforced a denial.
+func baseOutcome(denial, audit bool, srcIP, dstIP string, srcPort, dstPort uint16, proto uint8,
+	pid, ordinal uint32,
+) Outcome {
+	return Outcome{
 		Audit: AuditEvent{
 			SrcIP:       srcIP,
 			DstIP:       dstIP,
-			DstHostname: hostname,
 			DstPort:     dstPort,
 			Protocol:    getProtocolName(proto),
 			Process:     lookupProcessName(pid),
 			PID:         pid,
-			CNAMEChain:  cnameChain,
 			StepOrdinal: ordinal,
 		},
 		SrcPort:         srcPort,
-		DisplayHostname: displayHostname,
+		DisplayHostname: dstIP,
 		NotifyPort:      dstPort,
-		Enforced:        denial && !configMgr.IsAuditMode(),
+		Enforced:        denial && !audit,
 	}
-	return out, lateAllowed, matchedRule
+}
+
+// resolveOutcome is prepareOutcome's naming step: the destination's name
+// from the DNS cache or a reverse lookup, and for a denial the late-allow
+// reconciliation, onto out.
+func resolveOutcome(out *Outcome, configMgr *config.Manager, fw FirewallUpdater, l7 L7LateRegistrar,
+	denial bool, proto uint8, ordinal uint32, logger *slog.Logger,
+) (lateAllowed bool, matchedRule string) {
+	dstIP := out.Audit.DstIP
+	hostname, cnameChain := resolveDestination(configMgr, dstIP, denial, logger)
+	if denial {
+		lateAllowed, matchedRule = tryLateAllow(configMgr, fw, l7, hostname, dstIP,
+			out.Audit.DstPort, proto, ordinal, logger)
+	}
+	out.Audit.DstHostname, out.Audit.CNAMEChain = hostname, cnameChain
+	if hostname != "" {
+		out.DisplayHostname = hostname
+	}
+	return lateAllowed, matchedRule
 }
 
 // fromContainer reports whether rec's socket is a container's, by the
@@ -581,7 +598,7 @@ func ReportVerdict(rec VerdictRecord, configMgr *config.Manager, notificationTra
 		l7 = withoutStepTier{l7}
 	}
 	out, lateAllowed, matchedRule := prepareOutcome(configMgr, fw, l7, logger,
-		denial, rec.Degraded, rec.SrcIP, rec.DstIP, rec.SrcPort, rec.DstPort, rec.Proto,
+		denial, rec.Degraded, configMgr.IsAuditMode(), rec.SrcIP, rec.DstIP, rec.SrcPort, rec.DstPort, rec.Proto,
 		rec.PID, rec.StepOrdinal)
 
 	if rec.Decorate != nil {

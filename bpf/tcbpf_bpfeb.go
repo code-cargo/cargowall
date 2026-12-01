@@ -110,6 +110,7 @@ const (
 	TcBpfProgCwTcEgress           = "cw_tc_egress"
 	TcBpfProgCwTcIngress          = "cw_tc_ingress"
 	TcBpfVarBtfAnchorBlockedEvent = "btf_anchor_blocked_event"
+	TcBpfVarBtfAnchorIcmpDetail   = "btf_anchor_icmp_detail"
 	TcBpfVarStepRulesEnabled      = "step_rules_enabled"
 )
 
@@ -191,6 +192,7 @@ type TcBpfMapSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type TcBpfVariableSpecs struct {
 	BtfAnchorBlockedEvent *ebpf.VariableSpec `ebpf:"btf_anchor_blocked_event"`
+	BtfAnchorIcmpDetail   *ebpf.VariableSpec `ebpf:"btf_anchor_icmp_detail"`
 	StepRulesEnabled      *ebpf.VariableSpec `ebpf:"step_rules_enabled"`
 }
 
@@ -258,6 +260,7 @@ func (m *TcBpfMaps) Close() error {
 // It can be passed to LoadTcBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type TcBpfVariables struct {
 	BtfAnchorBlockedEvent *ebpf.Variable `ebpf:"btf_anchor_blocked_event"`
+	BtfAnchorIcmpDetail   *ebpf.Variable `ebpf:"btf_anchor_icmp_detail"`
 	StepRulesEnabled      *ebpf.Variable `ebpf:"step_rules_enabled"`
 }
 

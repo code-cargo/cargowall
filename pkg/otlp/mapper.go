@@ -155,6 +155,13 @@ func logRecordFromEvent(ev events.AuditEvent) *logspb.LogRecord {
 	if ev.MidStream {
 		attrs = append(attrs, boolAttr("cargowall.mid_stream", true))
 	}
+	if d := ev.ICMP; d != nil {
+		attrs = append(attrs, intAttr("cargowall.icmp.type", int64(d.Type)), intAttr("cargowall.icmp.code", int64(d.Code)),
+			stringAttr("cargowall.icmp.name", d.Name))
+		if d.TriggeredBy != nil {
+			attrs = append(attrs, stringAttr("cargowall.icmp.triggered_by", d.TriggeredBy.String()))
+		}
+	}
 	if ev.ContainerID != "" {
 		attrs = append(attrs, stringAttr("cargowall.container_id", ev.ContainerID))
 	}

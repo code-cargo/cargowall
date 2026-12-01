@@ -116,7 +116,7 @@ struct rule_port_key_v6 {
     __u32 policy;
     __u8 ip[16];
     __u16 port;
-    __u8 proto;           // IPPROTO_TCP (6) or IPPROTO_UDP (17)
+    __u8 proto;           // IPPROTO_TCP (6), IPPROTO_UDP (17), or IPPROTO_ICMP (1), ICMPv6's key too
     __u8 host_bits;
 } __attribute__((packed));
 
@@ -170,6 +170,71 @@ struct {
     __uint(max_entries, 16384);
     __uint(map_flags, BPF_F_NO_PREALLOC);
 } map_ports_v6 SEC(".maps");
+
+// ---- ICMPv6 on the link ----
+//
+// ICMPv6 egress is judged by its destination's rules, as ICMP is on IPv4,
+// except what a host needs to stay on its link (icmp6_link_passes). Which
+// destinations are on the link is the uplink's own view, its routes: each
+// on-link route's destination and each gateway, which userspace writes here
+// and keeps current (pkg/network's OnLinkWatcher). What the map misses is
+// judged by policy. That costs this: a neighbour that solicits this host
+// from an address outside the map gets no advertisement unless a rule
+// allows ICMP to it, so it can't resolve this host, and the drop is not
+// reported (the kernel's own neighbour discovery; userspace logs it at
+// Info). This host's own resolution, by multicast, still passes.
+
+#define VERDICT_PROTO_ICMP 1
+#define VERDICT_PROTO_ICMPV6 58
+
+// ICMPv6 neighbour discovery (RFC 4861): router solicitation (133) and
+// advertisement (134), neighbour solicitation (135) and advertisement
+// (136), redirect (137).
+#define ICMP6_ND_FIRST 133
+#define ICMP6_ND_LAST  137
+
+struct onlink_key_v6 {
+    __u32 prefixlen;
+    __u8 ip[16];
+} __attribute__((packed));
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct onlink_key_v6);
+    __type(value, __u8);
+    __uint(max_entries, 256);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+} map_onlink_v6 SEC(".maps");
+
+// icmp6_link_local reports whether dst is link-local unicast (fe80::/10),
+// which no router forwards.
+static __always_inline int icmp6_link_local(const __u8 dst[16]) {
+    return dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80;
+}
+
+// icmp6_read_type reads an ICMPv6 message's type and code at off into tc
+// and returns the type: -1, unknown, for a non-first fragment or when the
+// two bytes can't be read. Both hooks read it here, so they agree on which
+// ICMPv6 always passes (icmp6_link_passes).
+static __always_inline int icmp6_read_type(struct __sk_buff *skb, __u32 off, int non_first_frag, __u8 tc[2]) {
+    if (non_first_frag || bpf_skb_load_bytes(skb, off, tc, 2) != 0)
+        return -1;
+    return tc[0];
+}
+
+// icmp6_link_passes reports whether an ICMPv6 packet to dst always passes,
+// whatever the rules: to a link-local destination, or neighbour discovery
+// (type; -1 when it could not be read) to a destination on the uplink's
+// link. Multicast passes ahead of this, before the protocol is known.
+static __always_inline int icmp6_link_passes(const __u8 dst[16], int type) {
+    if (icmp6_link_local(dst))
+        return 1;
+    if (type < ICMP6_ND_FIRST || type > ICMP6_ND_LAST)
+        return 0;
+    struct onlink_key_v6 key = {.prefixlen = 128};
+    __builtin_memcpy(key.ip, dst, 16);
+    return bpf_map_lookup_elem(&map_onlink_v6, &key) != NULL;
+}
 
 // Audit mode map (0 = enforce/block, 1 = audit/log only)
 struct {
@@ -451,6 +516,11 @@ static __always_inline __u8 verdict_allowed_v4(struct __sk_buff *skb, __u32 dst_
 // network byte order.
 static __always_inline __u8 verdict_allowed_v6(struct __sk_buff *skb, const __u8 dst_ip6[16],
                                                __u16 dst_port, __u8 proto, __u8 *step_tier) {
+    // The one place ICMPv6 meets the rule maps: under the ICMP key, which
+    // userspace writes for both families, so a rule that allows ICMP allows
+    // ICMPv6 to its IPv6 addresses. Its port is 0, as ICMP's.
+    if (proto == VERDICT_PROTO_ICMPV6)
+        proto = VERDICT_PROTO_ICMP;
     __u64 hi, lo;
     __builtin_memcpy(&hi, dst_ip6, 8);
     __builtin_memcpy(&lo, dst_ip6 + 8, 8);

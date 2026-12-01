@@ -343,6 +343,9 @@ func Start(tcObjs *bpf.TcBpfObjects, scope podenv.Scope, logger *slog.Logger) (*
 		// A socket's step policy: its step tag and the tag's binding.
 		"map_sock_step":   tcObjs.MapSockStep,
 		"map_step_policy": tcObjs.MapStepPolicy,
+		// The uplink's IPv6 on-link destinations: ICMPv6 that always passes at
+		// TC is neither judged nor recorded here either.
+		"map_onlink_v6": tcObjs.MapOnlinkV6,
 	}
 	// tcbpf's maps are sized at its load: its tag map shrunk where step
 	// attribution is off, its rule maps to the policy's steps. Each stand-in

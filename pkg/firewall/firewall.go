@@ -468,15 +468,11 @@ func (f *FirewallImpl) addCIDRv4(policy uint32, ip4 net.IP, prefixLen uint32, ac
 // under policy. Must be called with f.mu held.
 func (f *FirewallImpl) addCIDRv6(policy uint32, ip6 net.IP, prefixLen uint32, actionVal uint8, ports []portProto, label string) error {
 	// Host routes (/128) share the per-IP accumulator with AddIP — see addCIDRv4.
-	// addIPv6Locked applies prepV6Ports itself, so pass the unfiltered ports.
+	// ICMP entries are written as on IPv4: cw_tc_egress looks ICMPv6 up
+	// under the ICMP key (verdict.h, verdict_allowed_v6).
 	if prefixLen == 128 {
 		_, err := f.addIPv6Locked(policy, ip6, ip6.String(), actionVal, ports)
 		return err
-	}
-
-	ports, skip := f.prepV6Ports(ports, "label", label)
-	if skip {
-		return nil
 	}
 
 	// Keyed by (network address, host_bits), as in addCIDRv4.
@@ -576,56 +572,6 @@ func expandPorts(ports []config.Port) (pp []portProto, known bool) {
 		}
 	}
 	return result, true
-}
-
-// stripICMPForV6 removes ICMP entries from a port list destined for the v6 BPF
-// maps. The v6 BPF data path (bpf/tcbpf.c, IPPROTO_ICMPV6 early-return)
-// unconditionally allows ICMPv6 before consulting the port map for NDP, so a
-// v6 port-map entry with proto=ICMP is dead and leaving PortSpecific=1 on the
-// LPM entry silently blackholes TCP/UDP. Returns the input slice unchanged in
-// the common case where no ICMP entries are present; otherwise allocates a
-// new slice (rule-load is not a hot path).
-func stripICMPForV6(ports []portProto) ([]portProto, bool) {
-	hasICMP := false
-	for _, pp := range ports {
-		if pp.Proto == protoICMP {
-			hasICMP = true
-			break
-		}
-	}
-	if !hasICMP {
-		return ports, false
-	}
-	filtered := make([]portProto, 0, len(ports)-1)
-	for _, pp := range ports {
-		if pp.Proto == protoICMP {
-			continue
-		}
-		filtered = append(filtered, pp)
-	}
-	return filtered, true
-}
-
-// prepV6Ports applies stripICMPForV6, logs when entries are dropped, and
-// reports whether the caller should skip the v6 write entirely (ICMP-only
-// rule — ICMPv6 is already unconditionally allowed by BPF, so writing a
-// PortSpecific=0 LPM entry would silently broaden to allow-all TCP/UDP and
-// PortSpecific=1 with no port entries would blackhole TCP/UDP).
-func (f *FirewallImpl) prepV6Ports(ports []portProto, labelKey, labelVal string) ([]portProto, bool) {
-	filtered, dropped := stripICMPForV6(ports)
-	skip := dropped && len(filtered) == 0
-	switch {
-	case skip:
-		// Whole rule is ICMP-only on v6: user's explicit intent is being satisfied
-		// only by the unconditional ICMPv6 allow in BPF. Worth surfacing so an
-		// operator debugging "why does v6 ICMP still work with cargowall?" or
-		// "why doesn't my ICMP rule restrict anything?" sees why.
-		f.logger.Warn("Skipping v6 rule: ICMP-only and ICMPv6 is unconditionally allowed", labelKey, labelVal)
-	case dropped:
-		// ICMP mixed with TCP/UDP — common under ProtocolAll expansion; noisy.
-		f.logger.Debug("Dropping ICMP port(s) from v6 rule; ICMPv6 is always allowed", labelKey, labelVal)
-	}
-	return filtered, skip
 }
 
 // AddIP adds a single IP to the BPF maps with the specified action and ports.
@@ -792,11 +738,6 @@ func (f *FirewallImpl) addIPv6Locked(policy uint32, ip6 net.IP, ipStr string, ac
 	if f.refuseUnspecifiedLocked(policy, ip6, ipStr) {
 		return false, nil
 	}
-	ports, skip := f.prepV6Ports(ports, "ip", ipStr)
-	if skip {
-		return false, nil
-	}
-
 	var ip16 [16]byte
 	copy(ip16[:], ip6)
 	key := bpf.RuleKeyV6(policy, 128, ip16)

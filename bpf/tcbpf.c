@@ -72,14 +72,15 @@
 // Event flags (blocked_event.flags bit field)
 #define EVENT_FLAG_MIDSTREAM 0x1  // non-SYN TCP drop: established connection killed mid-stream
 #define EVENT_FLAG_STEP_TIER 0x2  // the job's rules decided nothing, and the socket's step's own were asked
-#define EVENT_FLAG_ICMP          0x4 // ICMPv4 block: struct icmp_detail is in src_ip6 (below)
-#define EVENT_FLAG_ICMP_RAW_SOCK 0x8 // the packet's socket is an AF_INET raw ICMP socket, the kernel's own ICMP socket's shape
+#define EVENT_FLAG_ICMP          0x4 // ICMP block: struct icmp_detail in src_ip6 (IPv4), icmp6_detail in src_ip and dst_ip (IPv6)
+#define EVENT_FLAG_ICMP_RAW_SOCK 0x8 // the packet's socket is a raw ICMP socket of its family, the kernel's own ICMP socket's shape
 
 // icmp_detail.quoted bits: which of the quoted packet's fields were read.
 #define ICMP_QUOTED       0x1 // its protocol and addresses
 #define ICMP_QUOTED_PORTS 0x2 // its TCP or UDP ports
 
 #define CW_AF_INET 2
+#define CW_AF_INET6 10
 
 // ICMP error types, the ones that quote the packet they answer (RFC 792):
 // destination unreachable, source quench, redirect, time exceeded,
@@ -134,6 +135,26 @@ struct icmp_detail {
 _Static_assert(sizeof(struct icmp_detail) <= 16, "icmp_detail must fit in blocked_event.src_ip6");
 
 const struct icmp_detail *btf_anchor_icmp_detail __attribute__((unused));
+
+// What a denied ICMPv6 packet was. An IPv6 event leaves src_ip and dst_ip
+// unused, eight contiguous bytes, so the detail rides there, present when
+// EVENT_FLAG_ICMP says. For an error (types 1-4) it carries the quoted
+// packet's next header and, when that is TCP or UDP directly after the
+// quoted IPv6 header, its ports, in network byte order; the quoted
+// addresses don't fit, and the event's own addresses are usually theirs
+// reversed.
+struct icmp6_detail {
+    __u8 type;
+    __u8 code;
+    __u8 quoted;          // ICMP_QUOTED* bits: ICMP_QUOTED for the next header
+    __u8 quoted_nexthdr;
+    __u16 quoted_sport;
+    __u16 quoted_dport;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct icmp6_detail) == 8, "icmp6_detail must fill blocked_event.src_ip and dst_ip");
+
+const struct icmp6_detail *btf_anchor_icmp6_detail __attribute__((unused));
 
 
 // The rule/config maps (map_default_action, map_cidrs, map_ports,
@@ -362,20 +383,22 @@ static __always_inline int icmp_is_error(__u8 type) {
 }
 
 // Helper: EVENT_FLAG_ICMP_RAW_SOCK when the packet's socket is a full
-// AF_INET socket of type SOCK_RAW and protocol IPPROTO_ICMP, the shape of
-// the kernel's own ICMP socket, which sends its replies and errors; else 0.
+// socket of type SOCK_RAW of family and protocol (AF_INET and
+// IPPROTO_ICMP, or AF_INET6 and IPPROTO_ICMPV6), the shape of the kernel's
+// own ICMP socket of that family, which sends its replies and errors; else
+// 0.
 // A process's raw ICMP socket has the same shape, which is why userspace
 // also asks whether the socket has an owner. A forwarded packet has no
 // socket here, and a frame written on an AF_PACKET socket has one of
 // another family.
-static __always_inline __u8 icmp_raw_sock(struct __sk_buff *skb) {
+static __always_inline __u8 icmp_raw_sock(struct __sk_buff *skb, __u32 family, __u32 protocol) {
     struct bpf_sock *sk = skb->sk;
     if (!sk)
         return 0;
     sk = bpf_sk_fullsock(sk);
     if (!sk)
         return 0;
-    if (sk->family != CW_AF_INET || sk->type != SOCK_RAW || sk->protocol != IPPROTO_ICMP)
+    if (sk->family != family || sk->type != SOCK_RAW || sk->protocol != protocol)
         return 0;
     return EVENT_FLAG_ICMP_RAW_SOCK;
 }
@@ -429,8 +452,9 @@ static __always_inline int is_ipv6_ext_hdr(__u8 nexthdr) {
            nexthdr == IPPROTO_MH;
 }
 
-// Helper: submit an event for IPv6
-static __always_inline void submit_event_v6(struct __sk_buff *skb, __u8 src_ip6[16], __u8 dst_ip6[16], __u16 src_port, __u16 dst_port, __u8 ip_proto, __u8 is_allowed, __u8 flags) {
+// Helper: submit an event for IPv6. icmp, when not NULL, is copied over
+// src_ip and dst_ip (see struct icmp6_detail); flags say it is there.
+static __always_inline void submit_event_v6_icmp(struct __sk_buff *skb, __u8 src_ip6[16], __u8 dst_ip6[16], __u16 src_port, __u16 dst_port, __u8 ip_proto, __u8 is_allowed, __u8 flags, const struct icmp6_detail *icmp) {
     struct blocked_event *evt = bpf_ringbuf_reserve(&map_events, sizeof(*evt), 0);
     if (evt) {
         __builtin_memset(evt, 0, sizeof(*evt));
@@ -442,6 +466,8 @@ static __always_inline void submit_event_v6(struct __sk_buff *skb, __u8 src_ip6[
         evt->dst_port = dst_port;
         __builtin_memcpy(evt->src_ip6, src_ip6, 16);
         __builtin_memcpy(evt->dst_ip6, dst_ip6, 16);
+        if (icmp)
+            __builtin_memcpy(&evt->src_ip, icmp, sizeof(*icmp));
         evt->timestamp = bpf_ktime_get_ns();
         __u64 cookie = bpf_get_socket_cookie(skb);
         __u32 *pid = bpf_map_lookup_elem(&map_sock_pid, &cookie);
@@ -450,6 +476,45 @@ static __always_inline void submit_event_v6(struct __sk_buff *skb, __u8 src_ip6[
         evt->step_ordinal = ord ? *ord : 0;
         bpf_ringbuf_submit(evt, 0);
     }
+}
+
+static __always_inline void submit_event_v6(struct __sk_buff *skb, __u8 src_ip6[16], __u8 dst_ip6[16], __u16 src_port, __u16 dst_port, __u8 ip_proto, __u8 is_allowed, __u8 flags) {
+    submit_event_v6_icmp(skb, src_ip6, dst_ip6, src_port, dst_port, ip_proto, is_allowed, flags, NULL);
+}
+
+// ICMPv6 error types (RFC 4443): destination unreachable, packet too big,
+// time exceeded, parameter problem. Each quotes the packet it answers.
+static __always_inline int icmp6_is_error(__u8 type) {
+    return type >= 1 && type <= 4;
+}
+
+// Helper: what a denied ICMPv6 packet was, into d, its type and code
+// already read (tc); returns EVENT_FLAG_ICMP. Only ever called on the
+// denied path, after the verdict: a read that fails changes nothing but the
+// event's detail. l4_offset is the ICMPv6 header's.
+static __always_inline __u8 read_icmp6_detail(struct __sk_buff *skb, __u32 l4_offset, const __u8 tc[2],
+                                              struct icmp6_detail *d) {
+    d->type = tc[0];
+    d->code = tc[1];
+    if (!icmp6_is_error(tc[0]))
+        return EVENT_FLAG_ICMP;
+    // An error quotes the packet it answers after its own 8-byte header:
+    // the IPv6 header's next-header byte is 6 bytes in.
+    __u32 q_offset = l4_offset + 8;
+    __u8 q_nexthdr;
+    if (bpf_skb_load_bytes(skb, q_offset + 6, &q_nexthdr, 1) < 0)
+        return EVENT_FLAG_ICMP;
+    d->quoted_nexthdr = q_nexthdr;
+    d->quoted = ICMP_QUOTED;
+    if (q_nexthdr != IPPROTO_TCP && q_nexthdr != IPPROTO_UDP)
+        return EVENT_FLAG_ICMP;
+    __u16 ports[2];
+    if (bpf_skb_load_bytes(skb, q_offset + IPV6_HDR_LEN, ports, sizeof(ports)) < 0)
+        return EVENT_FLAG_ICMP;
+    d->quoted_sport = ports[0];
+    d->quoted_dport = ports[1];
+    d->quoted |= ICMP_QUOTED_PORTS;
+    return EVENT_FLAG_ICMP;
 }
 
 // Handle IPv4 egress traffic
@@ -547,7 +612,7 @@ static __always_inline int handle_ipv4(struct __sk_buff *skb, __u32 l3_offset) {
             struct icmp_detail d;
             __builtin_memset(&d, 0, sizeof(d));
             __u8 detail = is_non_first_fragment ? 0 : read_icmp_detail(skb, l3_offset + ip_hlen, &d);
-            detail |= icmp_raw_sock(skb);
+            detail |= icmp_raw_sock(skb, CW_AF_INET, IPPROTO_ICMP);
             // The protocol-block shape of submit_protocol_block_v4, with the detail.
             submit_event_v4_icmp(skb, src_ip, dst_ip, 0, ip_proto, ip_proto, 0, tier | detail, &d);
         } else if (is_tcp_midstream) {
@@ -629,14 +694,30 @@ static __always_inline int handle_ipv6(struct __sk_buff *skb, __u32 l3_offset) {
         }
     }
 
-    // Always allow ICMPv6 — it's required for IPv6 NDP (neighbor discovery,
-    // router solicitation, etc.) which is the IPv6 equivalent of ARP.
-    // Blocking it breaks basic IPv6 connectivity.
-    // Check AFTER extension header walking to handle fragmented ICMPv6.
-    // NOTE: pkg/firewall/firewall.go:stripICMPForV6 relies on this invariant.
-    // If this early-return is removed, drop that Go-side filter too.
-    if (nexthdr == IPPROTO_ICMPV6)
-        return TC_ACT_OK;
+    // ICMPv6 is judged by its destination's rules, as ICMP is on IPv4, after
+    // the extension-header walk. What a host needs to stay on its link
+    // always passes (icmp6_link_passes, verdict.h): any ICMPv6 to a
+    // link-local destination, and neighbour discovery to a destination on
+    // the uplink's link. The type of a non-first fragment, or of a header
+    // that can't be read, is unknown (-1): judged, so it fails closed.
+    if (nexthdr == IPPROTO_ICMPV6) {
+        __u8 tc[2] = {0, 0};
+        int type = icmp6_read_type(skb, l4_offset, is_non_first_fragment, tc);
+        if (icmp6_link_passes(dst_ip6, type))
+            return TC_ACT_OK;
+        __u8 step_tier;
+        if (verdict_allowed_v6(skb, dst_ip6, 0, nexthdr, &step_tier))
+            return TC_ACT_OK;
+        // What the packet was, for the event only, read after the verdict.
+        // The protocol-block shape: src_port 0, dst_port the protocol.
+        struct icmp6_detail d;
+        __builtin_memset(&d, 0, sizeof(d));
+        __u8 detail = type < 0 ? 0 : read_icmp6_detail(skb, l4_offset, tc, &d);
+        detail |= icmp_raw_sock(skb, CW_AF_INET6, IPPROTO_ICMPV6);
+        submit_event_v6_icmp(skb, src_ip6, dst_ip6, 0, nexthdr, nexthdr, 0,
+                             (step_tier ? EVENT_FLAG_STEP_TIER : 0) | detail, &d);
+        return check_audit_or_block();
+    }
 
     // Only allow TCP and UDP - block other protocols
     if (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP) {

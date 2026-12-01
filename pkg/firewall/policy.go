@@ -178,10 +178,7 @@ func (f *FirewallImpl) AddPolicyIP(policy uint32, ip net.IP, ports []config.Port
 	// The whole write is admitted before any of it is written, and scoped
 	// then: a write the budget refuses scopes nothing, and one whose scope
 	// fails writes nothing.
-	keys, writes := f.hostWriteKeysLocked(policy, ip4, ip6, ipStr, deny, allow)
-	if !writes {
-		return false, nil
-	}
+	keys := f.hostWriteKeysLocked(policy, ip4, ip6, ipStr, deny, allow)
 	if err := f.admitStepLocked(policy, ipStr, keys); err != nil {
 		return false, f.stepWriteErrLocked(policy, ipStr, err)
 	}
@@ -350,9 +347,8 @@ func (f *FirewallImpl) updateLPMLocked(key any, val bpf.TcBpfLpmVal) error {
 
 // hostWriteKeysLocked is every key a step host write to ip writes, its
 // denies' and its allows', as admitHostV4Locked and admitHostV6Locked plan
-// each, and whether it writes anything at all: an IPv6 write whose ports are
-// all ICMP writes nothing (prepV6Ports).
-func (f *FirewallImpl) hostWriteKeysLocked(policy uint32, ip4, ip6 net.IP, ipStr string, deny, allow []portProto) ([]plannedKey, bool) {
+// each.
+func (f *FirewallImpl) hostWriteKeysLocked(policy uint32, ip4, ip6 net.IP, ipStr string, deny, allow []portProto) []plannedKey {
 	if ip4 != nil {
 		network := binary.NativeEndian.Uint32(ip4)
 		keys := []plannedKey{{ruleMapCIDRs, bpf.RuleKey(policy, 32, network)}}
@@ -363,25 +359,19 @@ func (f *FirewallImpl) hostWriteKeysLocked(policy uint32, ip4, ip6 net.IP, ipStr
 				}
 			}
 		}
-		return keys, true
+		return keys
 	}
 	var network [16]byte
 	copy(network[:], ip6)
 	keys := []plannedKey{{ruleMapCIDRsV6, bpf.RuleKeyV6(policy, 128, network)}}
-	writes := false
-	for i, pp := range [][]portProto{deny, allow} {
-		stripped, dropped := stripICMPForV6(pp)
-		if dropped && len(stripped) == 0 || i == 0 && len(pp) == 0 {
-			continue // no write, ICMP alone; or no denies
-		}
-		writes = true
-		if f.hostPortsPlanned(policy, ipStr, stripped) {
-			for _, p := range stripped {
+	for _, pp := range [][]portProto{deny, allow} {
+		if f.hostPortsPlanned(policy, ipStr, pp) {
+			for _, p := range pp {
 				keys = append(keys, plannedKey{ruleMapPortsV6, bpf.RulePortKeyV6(policy, network, p.Port, p.Proto, 0)})
 			}
 		}
 	}
-	return keys, writes
+	return keys
 }
 
 // stepWriteErrLocked ends a step write, given its error. A failed write is
@@ -493,8 +483,7 @@ func (f *FirewallImpl) admitHostV4Locked(policy uint32, key bpf.TcBpfRuleKey, ip
 	return f.admitStepLocked(policy, ipStr, keys)
 }
 
-// admitHostV6Locked is the IPv6 twin of admitHostV4Locked, given the ports
-// prepV6Ports left.
+// admitHostV6Locked is the IPv6 twin of admitHostV4Locked.
 func (f *FirewallImpl) admitHostV6Locked(policy uint32, key bpf.TcBpfRuleKeyV6, ip [16]byte, ipStr string, ports []portProto) error {
 	keys := []plannedKey{{ruleMapCIDRsV6, key}}
 	if f.hostPortsPlanned(policy, ipStr, ports) {

@@ -19,6 +19,8 @@ package testenv
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -31,8 +33,10 @@ import (
 )
 
 // VethPair makes two named network namespaces joined by a veth pair, named
-// for prefix and this process: vA at 10.98.0.1/24 in the first, vB at
-// 10.98.0.2/24 in the second, both up with loopback. Both go at cleanup.
+// for prefix and this process: vA at 10.98.0.1/24 and 2001:db8:98::1/64 in
+// the first, vB at 10.98.0.2/24 and 2001:db8:98::2/64 in the second, both
+// up with loopback, the IPv6 addresses usable at once (no duplicate address
+// detection). Both go at cleanup.
 // It skips where there is no ip or no veth (SkipUnlessStrict).
 func VethPair(t *testing.T, prefix string) (a, b string) {
 	t.Helper()
@@ -65,6 +69,8 @@ func VethPair(t *testing.T, prefix string) (a, b string) {
 	}
 	ip("-n", a, "addr", "add", "10.98.0.1/24", "dev", "vA")
 	ip("-n", b, "addr", "add", "10.98.0.2/24", "dev", "vB")
+	ip("-n", a, "-6", "addr", "add", "2001:db8:98::1/64", "dev", "vA", "nodad")
+	ip("-n", b, "-6", "addr", "add", "2001:db8:98::2/64", "dev", "vB", "nodad")
 	for _, ns := range []string{a, b} {
 		ip("-n", ns, "link", "set", "lo", "up")
 	}
@@ -91,8 +97,8 @@ func EnterNetns(t *testing.T, name string) {
 }
 
 // UDPSocketIn opens a UDP socket bound to bind:port in the named network
-// namespace, on a thread that enters it and then dies with it, and closes it
-// at cleanup.
+// namespace, IPv4 or IPv6 as bind is, on a thread that enters it and then
+// dies with it, and closes it at cleanup.
 func UDPSocketIn(t *testing.T, name, bind string, port int) int {
 	t.Helper()
 	type result struct {
@@ -112,12 +118,19 @@ func UDPSocketIn(t *testing.T, name, bind string, port int) int {
 			ch <- result{-1, err}
 			return
 		}
-		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		addr := netip.MustParseAddr(bind)
+		family := unix.AF_INET6
+		var sa unix.Sockaddr = &unix.SockaddrInet6{Port: port, Addr: addr.As16()}
+		if addr.Is4() {
+			family = unix.AF_INET
+			sa = &unix.SockaddrInet4{Port: port, Addr: addr.As4()}
+		}
+		fd, err := unix.Socket(family, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 		if err != nil {
 			ch <- result{-1, err}
 			return
 		}
-		if err := unix.Bind(fd, &unix.SockaddrInet4{Port: port, Addr: netip.MustParseAddr(bind).As4()}); err != nil {
+		if err := unix.Bind(fd, sa); err != nil {
 			unix.Close(fd) // or it pins the namespace for the rest of the run
 			ch <- result{-1, err}
 			return
@@ -130,4 +143,49 @@ func UDPSocketIn(t *testing.T, name, bind string, port int) int {
 	}
 	t.Cleanup(func() { unix.Close(r.fd) })
 	return r.fd
+}
+
+// TCPListenerIn listens on address (host:port) in the named network
+// namespace, made on a thread that enters it and then dies with it, and
+// echoes back what each connection sends until it closes. Closed at cleanup.
+func TCPListenerIn(t *testing.T, name, address string) net.Listener {
+	t.Helper()
+	type result struct {
+		l   net.Listener
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread() // never unlocked: the thread exits in the namespace's stead
+		f, err := os.Open("/run/netns/" + name)
+		if err != nil {
+			ch <- result{nil, err}
+			return
+		}
+		defer f.Close()
+		if err := unix.Setns(int(f.Fd()), unix.CLONE_NEWNET); err != nil {
+			ch <- result{nil, err}
+			return
+		}
+		l, err := net.Listen("tcp", address)
+		ch <- result{l, err}
+	}()
+	r := <-ch
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	t.Cleanup(func() { r.l.Close() })
+	go func() {
+		for {
+			c, err := r.l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	return r.l
 }

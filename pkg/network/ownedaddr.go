@@ -288,7 +288,8 @@ func specificRoute(addr netip.Addr) error {
 		if len(m.Data) < unix.SizeofRtMsg || m.Data[7] != unix.RTN_UNICAST || int(m.Data[1]) <= generic {
 			continue
 		}
-		dst, oifs := routeAttrs(m.Data[unix.SizeofRtMsg:])
+		dst, _, hops := routeAttrs(m.Data[unix.SizeofRtMsg:])
+		oifs := hopIndexes(hops)
 		prefix := netip.PrefixFrom(dst, int(m.Data[1]))
 		if len(oifs) == 0 {
 			return fmt.Errorf("it is routed by %s", prefix)
@@ -322,33 +323,66 @@ func fibMatch(addr netip.Addr) ([]netlink.Message, error) {
 	})
 }
 
-// routeAttrs reads a route message's destination and output interfaces:
-// its one (RTA_OIF), or each of a multipath route's next hops'.
-func routeAttrs(b []byte) (dst netip.Addr, oifs []int) {
+// routeHop is one way out of a route: its output interface and, for a
+// route through a router, the gateway it sends to there.
+type routeHop struct {
+	oif     int
+	gateway netip.Addr // invalid for none: the destination is on oif's link
+}
+
+// routeAttrs reads a route message's attributes (after its struct rtmsg):
+// its destination, its table (RTA_TABLE; 0 when absent, the rtmsg's then),
+// and its hops: its one (RTA_OIF with RTA_GATEWAY, in either order), or
+// each of a multipath route's next hops (struct rtnexthop: len, flags,
+// hops, ifindex, then the hop's attributes, to len).
+func routeAttrs(b []byte) (dst netip.Addr, table uint32, hops []routeHop) {
 	ad, err := netlink.NewAttributeDecoder(b)
 	if err != nil {
-		return netip.Addr{}, nil
+		return netip.Addr{}, 0, nil
 	}
+	single := routeHop{oif: -1}
 	for ad.Next() {
 		switch ad.Type() {
 		case unix.RTA_DST:
 			dst, _ = netip.AddrFromSlice(ad.Bytes())
 		case unix.RTA_OIF:
-			oifs = append(oifs, int(ad.Uint32()))
+			single.oif = int(ad.Uint32())
+		case unix.RTA_GATEWAY:
+			single.gateway, _ = netip.AddrFromSlice(ad.Bytes())
+		case unix.RTA_TABLE:
+			table = ad.Uint32()
 		case unix.RTA_MULTIPATH:
-			// struct rtnexthop: len, flags, hops, ifindex, then the hop's
-			// attributes, to len.
-			for hops := ad.Bytes(); len(hops) >= unix.SizeofRtNexthop; {
-				n := int(binary.NativeEndian.Uint16(hops))
-				if n < unix.SizeofRtNexthop || n > len(hops) {
+			for next := ad.Bytes(); len(next) >= unix.SizeofRtNexthop; {
+				n := int(binary.NativeEndian.Uint16(next))
+				if n < unix.SizeofRtNexthop || n > len(next) {
 					break
 				}
-				oifs = append(oifs, int(int32(binary.NativeEndian.Uint32(hops[4:]))))
-				hops = hops[(n+3)&^3:]
+				hop := routeHop{oif: int(int32(binary.NativeEndian.Uint32(next[4:])))}
+				if had, err := netlink.NewAttributeDecoder(next[unix.SizeofRtNexthop:n]); err == nil {
+					for had.Next() {
+						if had.Type() == unix.RTA_GATEWAY {
+							hop.gateway, _ = netip.AddrFromSlice(had.Bytes())
+						}
+					}
+				}
+				hops = append(hops, hop)
+				next = next[(n+3)&^3:]
 			}
 		}
 	}
-	return dst.Unmap(), oifs
+	if single.oif >= 0 {
+		hops = append([]routeHop{single}, hops...)
+	}
+	return dst.Unmap(), table, hops
+}
+
+// hopIndexes is the output interfaces of hops.
+func hopIndexes(hops []routeHop) []int {
+	oifs := make([]int, 0, len(hops))
+	for _, h := range hops {
+		oifs = append(oifs, h.oif)
+	}
+	return oifs
 }
 
 // loopbackAddr adds (RTM_NEWADDR) or removes (RTM_DELADDR) addr on lo, as a

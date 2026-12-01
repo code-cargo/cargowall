@@ -61,12 +61,29 @@ func Uplinks(ifname string) []string {
 	var uplinks []string
 	seen := map[string]bool{"": true, "lo": true}
 	for _, start := range append([]string{ifname}, defaultRouteLinks()...) {
-		for name, hops := start, 0; !seen[name] && hops < maxMasterHops; name, hops = masterOf(name), hops+1 {
+		if seen[start] {
+			continue // its chain is in already: no rtnetlink asks for it
+		}
+		for _, name := range masterChain(start) {
+			if seen[name] {
+				break // the rest of the chain is in already
+			}
 			seen[name] = true
 			uplinks = append(uplinks, name)
 		}
 	}
 	return uplinks
+}
+
+// masterChain names the interface name and each master above it, to the
+// top of the chain or maxMasterHops; empty for "".
+func masterChain(name string) []string {
+	var chain []string
+	for name != "" && len(chain) < maxMasterHops && !slices.Contains(chain, name) {
+		chain = append(chain, name)
+		name = masterOf(name)
+	}
+	return chain
 }
 
 // DockerBridge reports whether the interface named name is a bridge Docker
@@ -97,8 +114,8 @@ func defaultRouteLinks() []string {
 			if len(m.Data) < unix.SizeofRtMsg || m.Data[1] != 0 || m.Data[7] != unix.RTN_UNICAST {
 				continue
 			}
-			_, oifs := routeAttrs(m.Data[unix.SizeofRtMsg:])
-			for _, index := range oifs {
+			_, _, hops := routeAttrs(m.Data[unix.SizeofRtMsg:])
+			for _, index := range hopIndexes(hops) {
 				if ifi, err := net.InterfaceByIndex(index); err == nil {
 					names = append(names, ifi.Name)
 				}

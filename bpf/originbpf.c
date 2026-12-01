@@ -396,7 +396,9 @@ static __always_inline void origin_emit(struct __sk_buff *skb, __u8 ip_version,
 //     protocol-block events.
 //   - Skipped entirely: non-first fragments (no L4 header; the flow's
 //     opening packet already produced a record) and, for v6, multicast and
-//     ICMPv6 (TC allows both silently — nothing to join).
+//     the ICMPv6 that always passes at TC (icmp6_link_passes: to link-local,
+//     and neighbour discovery on the link) — nothing to join. Other ICMPv6
+//     is a candidate with ports 0, as ICMP is on IPv4.
 
 // Carve-outs — traffic this hook never adjudicates, because it sees traffic
 // cw_tc_egress never did and denying it would break the host:
@@ -410,9 +412,10 @@ static __always_inline void origin_emit(struct __sk_buff *skb, __u8 ip_version,
 //     DNATs port 53 to 127.0.0.1 BEFORE this hook runs, so we also see the
 //     proxy's own inbound-side loopback. Belt-and-suspenders with the
 //     userspace 127.0.0.0/8 allow (cmd/start.go).
-//   - ICMP / ICMPv6: path-MTU discovery and NDP. cw_tc_egress treats ICMPv4 as
-//     a protocol-block candidate and always allows ICMPv6; dropping either
-//     here would break connectivity for traffic that is otherwise allowed.
+//   - ICMP / ICMPv6: path-MTU discovery and NDP. cw_tc_egress adjudicates
+//     both by the destination's rules, passing what a host needs on its
+//     link; dropping either here would break connectivity for traffic that
+//     is otherwise allowed.
 // L7 (TLS SNI / HTTP Host / QUIC) narrowing layer. Included here, after
 // map_origin_config, verdict_action, and audit_mode_active are all in scope,
 // because sni.h reuses that mode/audit ladder rather than a parallel one.
@@ -614,9 +617,11 @@ static __always_inline int is_ipv6_loopback(const __u8 ip6[16]) {
 
 // origin_carved_v6 is the v6 twin of origin_carved_v4 — the complete set
 // of classes this hook never denies, shared by the verdict path and the
-// unparsed path. Multicast, ::1, and ICMPv6 are included even though the
-// main path early-returns them before any verdict: a predicate that is
-// only MOSTLY the carve-out is how the two paths drift apart.
+// unparsed path. Multicast and ::1 are included even though the main path
+// returns before any verdict for them, and so is all ICMPv6, though the
+// main path returns early only for what always passes at TC: a predicate
+// that is only MOSTLY the carve-out is how the two paths drift apart. The
+// rest of ICMPv6 is carved here and recorded, since TC judges it.
 static __always_inline __u8 origin_carved_v6(struct __sk_buff *skb,
                                              const __u8 dst_ip6[16], __u8 proto) {
     return dst_ip6[0] == 0xff || is_ipv6_loopback(dst_ip6) ||
@@ -686,10 +691,14 @@ static __always_inline int origin_handle_v6(struct __sk_buff *skb, __u8 mode) {
         }
     }
 
-    // ICMPv6 is required for NDP — cw_tc_egress allows it unconditionally and
-    // pkg/firewall stripICMPForV6 depends on that invariant.
-    if (nexthdr == IPPROTO_ICMPV6)
-        return 1;
+    // ICMPv6 that always passes at TC (to link-local, neighbour discovery
+    // on the link) is neither judged nor recorded here: nothing to join.
+    // Other ICMPv6 is carved below, as ICMP is, and recorded for TC's event.
+    if (nexthdr == IPPROTO_ICMPV6) {
+        __u8 tc[2] = {0, 0};
+        if (icmp6_link_passes(dst_ip6, icmp6_read_type(skb, l4_offset, non_first_frag, tc)))
+            return 1;
+    }
 
     __u16 src_port = 0;
     __u16 dst_port = 0;
@@ -731,17 +740,20 @@ static __always_inline int origin_handle_v6(struct __sk_buff *skb, __u8 mode) {
     __u8 verdict = ORIGIN_VERDICT_NONE;
     __u8 step_tier = 0;  // apart from flags, as in the IPv4 handler
     if (mode != ORIGIN_MODE_OBSERVE) {
-        // Multicast, ::1, and ICMPv6 returned above, so a hit here is one
+        // Multicast and ::1 returned above, so a hit here is ICMPv6 or one
         // of the LOCAL classes (lo device / bridge-local) — same carve-out
         // and evaluation-order rationale as the IPv4 handler.
         __u8 carve_out = origin_carved_v6(skb, dst_ip6, nexthdr);
         if (carve_out) {
-            emit = 0;  // unjoinable local-only record — see the v4 handler
+            // An unjoinable local-only record is not emitted — see the v4
+            // handler. ICMPv6 to anywhere else stays in: its denials DO
+            // join at TC, as ICMP's do (proto 0 asks the local classes).
+            if (nexthdr != IPPROTO_ICMPV6 || origin_carved_v6(skb, dst_ip6, 0))
+                emit = 0;
         } else {
             if (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP) {
                 // cw_tc_egress protocol-gate parity — see the v4 handler.
-                // ICMPv6 already returned above, matching TC's
-                // unconditional allow.
+                // ICMPv6 is a carve-out class above, as ICMP is.
                 allowed = 0;
             } else {
                 allowed = verdict_allowed_v6(skb, dst_ip6, dst_port, nexthdr, &step_tier);

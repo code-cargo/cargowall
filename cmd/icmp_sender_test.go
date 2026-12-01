@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/code-cargo/cargowall/bpf"
+	"github.com/code-cargo/cargowall/pkg/network"
 	"github.com/code-cargo/cargowall/pkg/podenv"
 )
 
@@ -39,15 +41,24 @@ func TestAttachICMPSenders_Refused(t *testing.T) {
 	loadSockObjects = func(*bpf.TcBpfObjects, *slog.Logger, *bpf.SockBpfObjects) error {
 		return &ebpf.VerifierError{Cause: errors.New("invalid func unknown#46")}
 	}
+	savedWatch := watchOnLink
+	t.Cleanup(func() { watchOnLink = savedWatch })
+	watchOnLink = func(string, func(netip.Prefix) error, func(netip.Prefix) error, *slog.Logger) (*network.OnLinkWatcher, error) {
+		return nil, errors.New("no such interface")
+	}
 
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	var tc bpf.TcBpfObjects
-	senders := attachICMPSenders(&tc, podenv.Shape{}, logger)
+	senders := attachICMPSenders(&tc, podenv.Shape{}, "eth0", logger)
 	senders.Close()
 
 	out := buf.String()
-	assert.Equal(t, 1, strings.Count(out, "\n"), out)
+	// Two independent lines: the on-link watch that could not start, at
+	// Warn, and the hook's refusal, at Info.
+	assert.Equal(t, 2, strings.Count(out, "\n"), out)
+	assert.Contains(t, out, `level=WARN msg="Cannot watch the interface's IPv6 on-link routes`)
+	assert.Equal(t, 1, strings.Count(out, "level=WARN"), "the hook's refusal is not a warning")
 	assert.Contains(t, out, `level=INFO msg="ICMP senders will not be named`)
 	assert.Contains(t, out, "so every denied ICMP packet is reported as a block, the kernel's answers to inbound traffic included")
 	assert.Contains(t, out, "invalid func unknown#46")

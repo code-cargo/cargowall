@@ -18,10 +18,12 @@ package events
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -465,4 +467,149 @@ func TestProcessEvent_EnrichmentOrder(t *testing.T) {
 	assert.True(t, run(tcp), "a TCP denial: named, then enriched")
 	assert.True(t, run(kernelAnswer(BpfEventFlagICMP, [16]byte{8})), "an ICMP request: named, then enriched")
 	assert.False(t, run(kernelAnswer(allQuoted, portUnreachable)), "an answer candidate: enriched first")
+}
+
+// icmp6Event is a denied ICMPv6 event from 2001:db8::118 to 2001:db8:77::7
+// as cw_tc_egress writes it: the detail (icmp6_detail's bytes) over SrcIp
+// and DstIp.
+func icmp6Event(flags uint8, detail [8]byte) BpfBlockedEvent {
+	ev := BpfBlockedEvent{
+		IpVersion: 6, IpProto: 58, Flags: flags, DstPort: 58,
+		SrcIp:  binary.NativeEndian.Uint32(detail[0:4]),
+		DstIp:  binary.NativeEndian.Uint32(detail[4:8]),
+		SrcIp6: netip.MustParseAddr("2001:db8::118").As16(),
+		DstIp6: netip.MustParseAddr("2001:db8:77::7").As16(),
+	}
+	return ev
+}
+
+// portUnreachable6 is type 1 code 4 quoting UDP 41641 -> 5353.
+var portUnreachable6 = [8]byte{1, 4, icmpQuoted | icmpQuotedPorts, unix.IPPROTO_UDP, 0xa2, 0xa9, 0x14, 0xe9}
+
+func TestICMP6DetailFromEvent(t *testing.T) {
+	ev := icmp6Event(BpfEventFlagICMP, portUnreachable6)
+	d := icmpDetailFromEvent(&ev)
+	assert.Equal(t, &ICMPDetail{V6: true, Type: 1, Code: 4, Name: "port-unreachable", TriggeredBy: &ICMPQuotedPacket{
+		Protocol: "UDP", PortsRead: true, SrcPort: 41641, DstPort: 5353,
+	}}, d)
+	assert.Equal(t, "UDP port 41641 -> port 5353", d.TriggeredBy.String())
+	assert.Equal(t, ICMPError, d.Kind())
+
+	echoReply := icmp6Event(BpfEventFlagICMP, [8]byte{129})
+	assert.Equal(t, &ICMPDetail{V6: true, Type: 129, Name: "echo-reply"}, icmpDetailFromEvent(&echoReply))
+	none := icmp6Event(0, [8]byte{129})
+	assert.Nil(t, icmpDetailFromEvent(&none), "the flag, not the bytes, says there is detail")
+	tcp := icmp6Event(BpfEventFlagICMP, [8]byte{128})
+	tcp.IpProto = unix.IPPROTO_TCP
+	assert.Nil(t, icmpDetailFromEvent(&tcp))
+}
+
+func TestClassifyICMPv6(t *testing.T) {
+	for typ, want := range map[uint8]ICMPKind{
+		1: ICMPError, 2: ICMPError, 3: ICMPError, 4: ICMPError, 128: ICMPRequest, 129: ICMPReply,
+		133: ICMPNeighbourDiscovery, 134: ICMPNeighbourDiscovery, 135: ICMPNeighbourDiscovery,
+		136: ICMPNeighbourDiscovery, 137: ICMPNeighbourDiscovery, 0: ICMPOther, 5: ICMPOther, 138: ICMPOther,
+	} {
+		assert.Equal(t, want, ClassifyICMPv6(typ), "type %d", typ)
+	}
+}
+
+func TestICMP6Name(t *testing.T) {
+	for _, c := range []struct {
+		typ, code uint8
+		want      string
+	}{
+		{128, 0, "echo-request"},
+		{129, 0, "echo-reply"},
+		{1, 4, "port-unreachable"},
+		{1, 0, "no-route"},
+		{1, 9, "destination-unreachable"},
+		{2, 0, "packet-too-big"},
+		{3, 0, "time-exceeded"},
+		{4, 0, "parameter-problem"},
+		{133, 0, "router-solicitation"},
+		{134, 0, "router-advertisement"},
+		{135, 0, "neighbor-solicitation"},
+		{136, 0, "neighbor-advertisement"},
+		{137, 0, "redirect"},
+		{200, 0, "type-200"},
+	} {
+		assert.Equal(t, c.want, icmp6Name(c.typ, c.code))
+	}
+}
+
+// The ICMPv6 error types cw_tc_egress reads a quote for are ClassifyICMPv6's.
+func TestICMP6ErrorTypesMatchTcSource(t *testing.T) {
+	src, err := os.ReadFile("../../bpf/tcbpf.c")
+	require.NoError(t, err)
+	require.Contains(t, string(src), "static __always_inline int icmp6_is_error(__u8 type) {\n    return type >= 1 && type <= 4;\n}")
+	var inGo []uint8
+	for typ := range 256 {
+		if ClassifyICMPv6(uint8(typ)) == ICMPError {
+			inGo = append(inGo, uint8(typ))
+		}
+	}
+	assert.Equal(t, []uint8{1, 2, 3, 4}, inGo)
+}
+
+// The kernel's ICMPv6 answers (echo reply, errors 1-4) from its own ICMPv6
+// socket, unowned, with the owner hook complete, are not reported, as on
+// IPv4. Everything else denied is a protocol block: a request, a
+// neighbour advertisement sent off the link, an owned answer.
+func TestProcessEvent_InboundICMPv6Answer(t *testing.T) {
+	answer := func(detail [8]byte) BpfBlockedEvent {
+		return icmp6Event(BpfEventFlagICMP|BpfEventFlagICMPRawSock, detail)
+	}
+	owned := answer(portUnreachable6)
+	owned.Pid = 4242
+	ownedNA := answer([8]byte{136})
+	ownedNA.Pid = 4242
+	for _, tc := range []struct {
+		name   string
+		ev     BpfBlockedEvent
+		audit  bool
+		denial bool
+		msg    string // the not-reported line's message
+	}{
+		{"the kernel's port unreachable", answer(portUnreachable6), false, false, "ICMP reply to inbound traffic dropped"},
+		{"the kernel's echo reply", answer([8]byte{129}), false, false, "ICMP reply to inbound traffic dropped"},
+		{"the kernel's packet too big", answer([8]byte{2}), false, false, "ICMP reply to inbound traffic dropped"},
+		// Its own neighbour discovery off the link: a probe to a neighbour
+		// something already sent to, an advertisement answering an inbound
+		// solicitation.
+		{
+			"the kernel's neighbour solicitation off the link", answer([8]byte{135}), false, false,
+			"ICMPv6 neighbour discovery to a destination off the link dropped",
+		},
+		{
+			"the kernel's neighbour advertisement off the link", answer([8]byte{136}), false, false,
+			"ICMPv6 neighbour discovery to a destination off the link dropped",
+		},
+		{
+			"the kernel's neighbour advertisement, audit mode", answer([8]byte{136}), true, false,
+			"ICMPv6 neighbour discovery to a destination off the link passed (audit mode)",
+		},
+		{"an echo request", answer([8]byte{128}), false, true, ""},
+		{"an owned port unreachable", owned, false, true, ""},
+		{"an owned neighbour advertisement (a process crafting it)", ownedNA, false, true, ""},
+		{"a neighbour advertisement without the flag (forwarded, AF_PACKET)", icmp6Event(BpfEventFlagICMP, [8]byte{136}), false, true, ""},
+		{"no raw-socket flag", icmp6Event(BpfEventFlagICMP, portUnreachable6), false, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := processICMP(t, tc.audit, true, tc.ev)
+			if tc.denial {
+				require.Len(t, r.audits, 1)
+				assert.Equal(t, EventProtocolBlocked, r.audits[0].EventType)
+				assert.Equal(t, "ICMPv6", r.audits[0].Protocol)
+				require.NotNil(t, r.audits[0].ICMP)
+				assert.True(t, r.audits[0].ICMP.V6)
+				return
+			}
+			assert.Empty(t, r.audits)
+			assert.Contains(t, r.log, `level=INFO msg="`+tc.msg+`"`)
+			assert.Contains(t, r.log, "dst_ip=2001:db8:77::7")
+		})
+	}
+	r := processICMP(t, false, true, answer(portUnreachable6))
+	assert.Contains(t, r.log, `kind=error icmp_type=1 icmp_code=4 icmp=port-unreachable triggered_by="UDP port 41641 -> port 5353"`)
 }

@@ -218,12 +218,6 @@ func (cm *Manager) LoadConfigFromRules(rules []Rule, defaultAction Action) error
 	})
 }
 
-// isIPv6CIDR reports whether value parses as an IPv6 CIDR.
-func isIPv6CIDR(value string) bool {
-	ip, _, err := net.ParseCIDR(value)
-	return err == nil && ip.To4() == nil
-}
-
 // canonicalCIDR returns the canonical string form of a CIDR or bare-IP rule
 // value, so textually-different-but-equivalent values collapse to one entry:
 //
@@ -319,9 +313,6 @@ func validateRules(rules []Rule) error {
 		for _, p := range rule.Ports {
 			if p.Protocol == ProtocolICMP && p.Port != 0 {
 				return fmt.Errorf("ICMP rules must have port=0, got %d", p.Port)
-			}
-			if p.Protocol == ProtocolICMP && rule.Type == RuleTypeCIDR && isIPv6CIDR(rule.Value) {
-				return fmt.Errorf("ICMP (proto 1) is IPv4-only; ICMPv6 is always allowed on IPv6 CIDR %q", rule.Value)
 			}
 		}
 	}

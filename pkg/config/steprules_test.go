@@ -89,7 +89,6 @@ func TestLoadConfig_StepRejects(t *testing.T) {
 		{"missing protocol", `[{"id": "a", "rules": [{"type": "hostname", "value": "x.com", "ports": [{"port": 443}]}]}]`, `protocol "" must be`},
 		{"unknown protocol", `[{"id": "a", "rules": [{"type": "hostname", "value": "x.com", "ports": [{"port": 443, "protocol": "sctp"}]}]}]`, `protocol "sctp" must be`},
 		{"ICMP with a port", `[{"id": "a", "rules": [{"type": "cidr", "value": "10.0.0.0/8", "ports": [{"port": 8, "protocol": "icmp"}]}]}]`, "port=0"},
-		{"ICMP on IPv6", `[{"id": "a", "rules": [{"type": "cidr", "value": "2001:db8::/32", "ports": [{"port": 0, "protocol": "icmp"}]}]}]`, "IPv4-only"},
 		{"empty id", `[{"id": "", "rules": []}]`, "step id is empty"},
 		{"id starts with a digit", `[{"id": "1build", "rules": []}]`, "must start with"},
 		{"id with a dot", `[{"id": "build.x", "rules": []}]`, "must start with"},

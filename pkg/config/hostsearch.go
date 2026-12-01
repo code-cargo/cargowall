@@ -72,7 +72,11 @@ func (cm *Manager) IsHostSearchSuffix(suffix string) bool {
 // host's list is safe, and an operator may list one as a search domain
 // (classifySearchDomain), whose hosts are named directly under it with no
 // narrower suffix to list instead. home.arpa (RFC 8375): the special-use
-// domain for home networks, and pfSense's default domain.
+// domain for home networks, and pfSense's default domain. Unregistrable is
+// not unresolvable: it is delegated to the AS112 anycast servers
+// (blackhole-1 and blackhole-2.iana.org), so a name under it that the
+// resolver doesn't answer itself goes on to them, as a name under an
+// undelegated private suffix goes on to the root.
 var specialUseSuffixes = map[string]bool{"home.arpa": true}
 
 // isPublicSuffix reports whether a bare suffix is a public suffix. Stripping

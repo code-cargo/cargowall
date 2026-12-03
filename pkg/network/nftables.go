@@ -18,8 +18,10 @@ package network
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 
 	"github.com/google/nftables/binaryutil"
@@ -187,15 +189,19 @@ func iifnamePrefix(op expr.CmpOp, prefix string) []expr.Any {
 	}
 }
 
-func ctStateNew() []expr.Any {
+func ctStateNew() []expr.Any { return ctState(expr.CtStateBitNEW, expr.CmpOpNeq) }
+
+// ctState matches a packet by one bit of its conntrack state: set for
+// CmpOpNeq, clear for CmpOpEq.
+func ctState(bit uint32, op expr.CmpOp) []expr.Any {
 	zero := binaryutil.NativeEndian.PutUint32(0)
 	return []expr.Any{
 		&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
 		&expr.Bitwise{
 			SourceRegister: 1, DestRegister: 1, Len: 4,
-			Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitNEW), Xor: zero,
+			Mask: binaryutil.NativeEndian.PutUint32(bit), Xor: zero,
 		},
-		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: zero},
+		&expr.Cmp{Op: op, Register: 1, Data: zero},
 	}
 }
 
@@ -218,6 +224,73 @@ func dnat(addr net.IP, p uint16) []expr.Any {
 
 func verdict(kind expr.VerdictKind) []expr.Any {
 	return []expr.Any{&expr.Verdict{Kind: kind}}
+}
+
+// ctTracked matches a packet nothing has left untracked: one a notrack
+// ahead of this rule exempted from conntrack fails it. Ahead of conntrack a
+// packet has no entry yet, which is not the same state.
+func ctTracked() []expr.Any { return ctState(expr.CtStateBitUNTRACKED, expr.CmpOpEq) }
+
+// ctOriginalZone puts the flow a packet starts in conntrack zone zone, in
+// its original direction alone (nft's "ct original zone set"): the packet
+// matches only entries made in that zone, and the entry it makes is found
+// by no packet outside it, while the flow's replies, which carry no zone,
+// still find that entry by its reply tuple. It takes effect only in a chain
+// that runs ahead of conntrack, and there it tracks even a packet a notrack
+// had exempted, so a rule that must leave those alone matches ctTracked
+// first. On a packet an earlier chain has already given a zone it does
+// nothing: that zone stands. key is NFT_CT_ZONE; a test passes one the
+// kernel refuses, to stand in for a kernel built without conntrack zones.
+func ctOriginalZone(key expr.CtKey, zone uint16) []expr.Any {
+	return []expr.Any{
+		&expr.Immediate{Register: 1, Data: binaryutil.NativeEndian.PutUint16(zone)},
+		ctZoneSet{key: key, sreg: 1},
+	}
+}
+
+// ipCtDirOriginal is IP_CT_DIR_ORIGINAL (include/uapi/linux/netfilter/
+// nf_conntrack_tuple_common.h).
+const ipCtDirOriginal = 0
+
+// ctZoneSet is the ct statement that sets a flow's zone in one direction.
+// google/nftables cannot encode it: for a ct statement that sets a key it
+// writes no direction, and where it writes one, for a key it reads, it
+// writes four bytes where the kernel reads one. A zone set without its
+// direction would hold both directions of the flow, and the flow's replies,
+// which arrive in no zone, would never find it. So marshalExpr encodes this
+// one, from its own fields. It embeds the library's expression only to be
+// one in a rule's list, expr.Any's methods being unexported, and embeds it
+// nil: handed to the library's encoder by mistake, a statement that carried
+// its fields there would be written without its direction, a valid rule
+// that hides every flow from its replies, and nothing would say so. Nil, it
+// panics there instead.
+type ctZoneSet struct {
+	*expr.Ct            // always nil
+	key      expr.CtKey // NFT_CT_ZONE
+	sreg     uint32     // the register that holds the zone
+}
+
+// marshalExpr is e as one element of a rule's expression list: the
+// library's encoding of every expression but a ctZoneSet, which is encoded
+// here with its direction.
+func marshalExpr(fam tableFamily, e expr.Any) ([]byte, error) {
+	set, ok := e.(ctZoneSet)
+	if !ok {
+		return expr.Marshal(byte(fam), e)
+	}
+	data := netlink.NewAttributeEncoder()
+	data.ByteOrder = binary.BigEndian
+	data.Uint32(unix.NFTA_CT_KEY, uint32(set.key))
+	data.Uint32(unix.NFTA_CT_SREG, set.sreg)
+	data.Uint8(unix.NFTA_CT_DIRECTION, ipCtDirOriginal)
+	b, err := data.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return netlink.MarshalAttributes([]netlink.Attribute{
+		{Type: unix.NFTA_EXPR_NAME, Data: []byte("ct\x00")},
+		{Type: unix.NLA_F_NESTED | unix.NFTA_EXPR_DATA, Data: b},
+	})
 }
 
 // redirectChain is one base chain of a table, the redirect's or a guard's,
@@ -284,7 +357,7 @@ func chainMsgs(fam tableFamily, table string, c redirectChain) ([]netlink.Messag
 			ae.String(unix.NFTA_RULE_CHAIN, c.name)
 			ae.Nested(unix.NFTA_RULE_EXPRESSIONS, func(list *netlink.AttributeEncoder) error {
 				for _, e := range exprs {
-					b, err := expr.Marshal(byte(fam), e)
+					b, err := marshalExpr(fam, e)
 					if err != nil {
 						return err
 					}
@@ -341,4 +414,30 @@ func transact(conn *netlink.Conn, msgs []netlink.Message) error {
 		acked += len(replies)
 	}
 	return nil
+}
+
+// nftDrain is how long transactKeep waits for one more answer before it
+// takes a refused transaction's answers for read.
+const nftDrain = 50 * time.Millisecond
+
+// transactKeep is transact on a socket that is kept after a refusal. A
+// refused transaction is answered once for each of its requests, and
+// transact stops at the first error: the rest stay queued, and the next
+// transaction on the socket would read them as its own. This reads them
+// off. Every answer is queued by the time the send returns (see transact),
+// so a short wait for one more finds the queue empty.
+func transactKeep(conn *netlink.Conn, msgs []netlink.Message) error {
+	err := transact(conn, msgs)
+	if err == nil {
+		return nil
+	}
+	for range msgs {
+		if conn.SetReadDeadline(time.Now().Add(nftDrain)) != nil {
+			break
+		}
+		if _, rerr := conn.Receive(); errors.Is(rerr, os.ErrDeadlineExceeded) {
+			break
+		}
+	}
+	return err
 }

@@ -20,10 +20,12 @@ package network
 // interfaces, and the listeners and checks that tell whether one landed.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -76,6 +78,18 @@ func udp4(src, dst net.IP, sport, dport uint16, payload string) []byte {
 // is not optional, and the kernel checks it on a packet arriving off a
 // TUN.
 func tcp4SYN(src, dst net.IP, sport, dport uint16) []byte {
+	return tcp4Segment(src, dst, sport, dport, 1, 0, tcpSYN)
+}
+
+// TCP header flags.
+const (
+	tcpSYN = 0x02
+	tcpACK = 0x10
+)
+
+// tcp4Segment builds an IPv4/TCP segment with no payload, with the given
+// sequence and acknowledgement numbers and flags, and both checksums.
+func tcp4Segment(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte) []byte {
 	b := make([]byte, 40)
 	b[0] = 0x45 // version 4, 5-word header
 	binary.BigEndian.PutUint16(b[2:], uint16(len(b)))
@@ -87,9 +101,10 @@ func tcp4SYN(src, dst net.IP, sport, dport uint16) []byte {
 	tcp := b[20:]
 	binary.BigEndian.PutUint16(tcp[0:], sport)
 	binary.BigEndian.PutUint16(tcp[2:], dport)
-	binary.BigEndian.PutUint32(tcp[4:], 1)                // sequence number
-	tcp[12] = 5 << 4                                      // 5-word header
-	tcp[13] = 0x02                                        // SYN
+	binary.BigEndian.PutUint32(tcp[4:], seq)
+	binary.BigEndian.PutUint32(tcp[8:], ack)
+	tcp[12] = 5 << 4 // 5-word header
+	tcp[13] = flags
 	binary.BigEndian.PutUint16(tcp[14:], 0xffff)          // window
 	pseudo := uint32(unix.IPPROTO_TCP) + uint32(len(tcp)) // and both addresses
 	binary.BigEndian.PutUint16(tcp[16:], inetChecksum(pseudo, b[12:20], tcp))
@@ -233,15 +248,67 @@ func resentUntil(t *testing.T, wire *os.File, pkt []byte, l *net.UDPConn, want s
 // own when marked.
 func query(t *testing.T, addr, payload string, marked bool) {
 	t.Helper()
-	d := net.Dialer{}
+	queryFrom(t, 0, addr, payload, marked).Close()
+}
+
+// queryFrom sends payload to addr from local port sport, any free one for 0,
+// marked as the proxy's own when marked, and returns the socket. Once it is
+// closed the next sender can take the port, while the flow's conntrack entry
+// is still live.
+func queryFrom(t *testing.T, sport int, addr, payload string, marked bool) *net.UDPConn {
+	t.Helper()
+	d := net.Dialer{LocalAddr: &net.UDPAddr{Port: sport}}
 	if marked {
 		d.Control = MarkDNSProxySocket
 	}
 	c, err := d.Dial(ipNet("udp", addr), addr)
 	require.NoError(t, err)
-	defer c.Close()
 	_, err = c.Write([]byte(payload))
 	require.NoError(t, err)
+	return c.(*net.UDPConn)
+}
+
+// leftBy reports whether a packet carrying payload left by wire, a TUN's
+// file, within wait: what the kernel routes out of a TUN is what a read of
+// it returns.
+func leftBy(t *testing.T, wire *os.File, payload string, wait time.Duration) bool {
+	t.Helper()
+	buf := make([]byte, 2048)
+	for end := time.Now().Add(wait); time.Now().Before(end); {
+		require.NoError(t, wire.SetReadDeadline(end))
+		n, err := wire.Read(buf)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return false
+		}
+		require.NoError(t, err)
+		if bytes.Contains(buf[:n], []byte(payload)) {
+			return true
+		}
+	}
+	return false
+}
+
+// tcp4Left returns the TCP header of the first IPv4 TCP segment for dport
+// with exactly flags that leaves by wire within wait, nil when none does.
+func tcp4Left(t *testing.T, wire *os.File, dport uint16, flags byte, wait time.Duration) []byte {
+	t.Helper()
+	buf := make([]byte, 2048)
+	for end := time.Now().Add(wait); time.Now().Before(end); {
+		require.NoError(t, wire.SetReadDeadline(end))
+		n, err := wire.Read(buf)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil
+		}
+		require.NoError(t, err)
+		if n < 40 || buf[0]>>4 != 4 || buf[9] != unix.IPPROTO_TCP {
+			continue
+		}
+		tcp := buf[int(buf[0]&0x0f)*4 : n]
+		if len(tcp) >= 20 && binary.BigEndian.Uint16(tcp[2:]) == dport && tcp[13] == flags {
+			return slices.Clone(tcp)
+		}
+	}
+	return nil
 }
 
 const (

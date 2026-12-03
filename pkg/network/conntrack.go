@@ -51,9 +51,14 @@ const (
 	ctaTupleOrig = 1  // CTA_TUPLE_ORIG
 	ctaZone      = 18 // CTA_ZONE
 
-	// Nested under CTA_TUPLE_ORIG (enum ctattr_tuple).
+	// Nested under CTA_TUPLE_ORIG (enum ctattr_tuple). CTA_TUPLE_ZONE is a
+	// big-endian u16 like CTA_ZONE: the zone of an entry that is in one in
+	// this direction alone (`ct original zone set`, as the redirect puts the
+	// proxy's own queries in one), which the kernel reports here instead of
+	// in CTA_ZONE, and reads here from a delete.
 	ctaTupleIP    = 1 // CTA_TUPLE_IP
 	ctaTupleProto = 2 // CTA_TUPLE_PROTO
+	ctaTupleZone  = 3 // CTA_TUPLE_ZONE
 
 	// Nested under CTA_TUPLE_IP (enum ctattr_ip).
 	ctaIPv4Src = 1 // CTA_IP_V4_SRC
@@ -99,14 +104,17 @@ func nfgenmsg(family uint8) []byte {
 // ctTuple is one flow's original-direction identity plus its conntrack
 // zone — exactly the fields ctnetlink needs to address the entry for
 // deletion. The addresses are of one family, which is the entry's table.
-// Ports and zone are host order.
+// Ports and zones are host order. An entry has at most one of zone, which
+// holds both its directions, and origZone, which holds the original one
+// alone.
 type ctTuple struct {
-	src     netip.Addr
-	dst     netip.Addr
-	proto   uint8
-	srcPort uint16
-	dstPort uint16
-	zone    uint16
+	src      netip.Addr
+	dst      netip.Addr
+	proto    uint8
+	srcPort  uint16
+	dstPort  uint16
+	zone     uint16
+	origZone uint16
 }
 
 // family is the conntrack table the tuple lives in.
@@ -131,8 +139,9 @@ func be16(p uint16) []byte {
 }
 
 // marshalDeleteAttrs encodes the attribute tree addressing one conntrack
-// entry for deletion: CTA_TUPLE_ORIG, plus CTA_ZONE when the entry lives in
-// a non-default zone.
+// entry for deletion: CTA_TUPLE_ORIG, plus the zone the entry lives in when
+// that is not the default: CTA_ZONE, or CTA_TUPLE_ZONE inside the tuple for
+// a zone of the original direction alone.
 func marshalDeleteAttrs(t ctTuple) ([]byte, error) {
 	ae := netlink.NewAttributeEncoder()
 	if t.zone != 0 {
@@ -155,6 +164,9 @@ func marshalDeleteAttrs(t ctTuple) ([]byte, error) {
 			pae.Bytes(ctaProtoDstPort, be16(t.dstPort))
 			return nil
 		})
+		if t.origZone != 0 {
+			nae.Bytes(ctaTupleZone, be16(t.origZone))
+		}
 		return nil
 	})
 	return ae.Encode()
@@ -188,6 +200,10 @@ func parseConntrackTupleOrig(data []byte) (ctTuple, bool) {
 		ad.Nested(func(nad *netlink.AttributeDecoder) error {
 			for nad.Next() {
 				switch nad.Type() {
+				case ctaTupleZone:
+					if b := nad.Bytes(); len(b) >= 2 {
+						t.origZone = binary.BigEndian.Uint16(b)
+					}
 				case ctaTupleIP:
 					nad.Nested(func(iad *netlink.AttributeDecoder) error {
 						for iad.Next() {

@@ -32,6 +32,7 @@ import (
 	"unsafe"
 
 	"github.com/google/nftables"
+	"github.com/mdlayher/netlink"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -534,7 +535,7 @@ func TestDNSRedirect_InetRefused(t *testing.T) {
 	require.NoError(t, r.Install(RedirectSpec{IPv6: true}))
 	t.Cleanup(func() { _ = r.Teardown() })
 	require.Error(t, r.IPv6Refused(), "the refusal must be kept for the caller to report")
-	require.Equal(t, map[string]int{"ip output": 8, "ip input": 2}, redirectRules(t))
+	require.Equal(t, map[string]int{"ip output": 8, "ip input": 2, "ip rawoutput": 2}, redirectRules(t))
 	query(t, "10.53.0.2:53", "v4", false)
 	got, _ := received(t, proxy, arrives)
 	require.Equal(t, "v4", got, "the IPv4-only redirect must still redirect")
@@ -560,7 +561,7 @@ func TestDNSRedirect_Ownership(t *testing.T) {
 	require.NoError(t, other.Flush())
 	r := NewDNSRedirect(logger)
 	require.NoError(t, r.Install(RedirectSpec{ContainerIPv4: ContainerDNSIPv4}))
-	want := map[string]int{"ip output": 8, "ip input": 2, "ip prerouting": 4}
+	want := map[string]int{"ip output": 8, "ip input": 2, "ip prerouting": 4, "ip rawoutput": 2}
 	require.Equal(t, want, redirectRules(t), "setup must replace an unowned table, not add to it")
 
 	for _, ipv6 := range []bool{false, true} {
@@ -614,8 +615,8 @@ func TestDNSRedirect_FamilySwitch(t *testing.T) {
 		from, to bool
 		want     map[string]int
 	}{
-		{false, true, map[string]int{"inet output": 10, "inet input": 2}},
-		{true, false, map[string]int{"ip output": 8, "ip input": 2}},
+		{false, true, map[string]int{"inet output": 10, "inet input": 2, "inet rawoutput": 2}},
+		{true, false, map[string]int{"ip output": 8, "ip input": 2, "ip rawoutput": 2}},
 	} {
 		leftover := refusedOwner(logger) // unowned, so it outlives its socket
 		require.NoError(t, leftover.Install(RedirectSpec{IPv6: c.from}))
@@ -639,7 +640,7 @@ func TestDNSRedirect_Unowned(t *testing.T) {
 	addTun(t, "cw0", net.IPv4(10, 53, 0, 1))
 	proxy := listenUDP(t, "127.0.0.1:53")
 	logger := discardLogger()
-	want := map[string]int{"ip output": 8, "ip input": 2}
+	want := map[string]int{"ip output": 8, "ip input": 2, "ip rawoutput": 2}
 
 	r := refusedOwner(logger)
 	require.NoError(t, r.Install(RedirectSpec{}), "a refused owner flag must fall back to an unowned table")
@@ -662,7 +663,7 @@ func TestDNSRedirect_Unowned(t *testing.T) {
 	// removes an unowned one.
 	dual := refusedOwner(logger)
 	require.NoError(t, dual.Install(RedirectSpec{IPv6: true}))
-	require.Equal(t, map[string]int{"inet output": 10, "inet input": 2}, redirectRules(t))
+	require.Equal(t, map[string]int{"inet output": 10, "inet input": 2, "inet rawoutput": 2}, redirectRules(t))
 	require.NoError(t, dual.Teardown())
 	require.Empty(t, redirectRules(t), "teardown must remove an unowned inet table")
 
@@ -760,7 +761,10 @@ func redirectRules(t *testing.T) map[string]int {
 
 // tableRules counts the rules of the tables named table per family and
 // chain ("ip6 input"), read back by google/nftables rather than by the code
-// that wrote them.
+// that wrote them, rules decoded. All but the redirect's rawoutput: the
+// library cannot read a ct statement's direction back (it expects four
+// bytes where the kernel writes one), so that chain's rules are counted
+// from the kernel's own dump, undecoded.
 func tableRules(t *testing.T, table string) map[string]int {
 	t.Helper()
 	conn, err := nftables.New()
@@ -776,10 +780,36 @@ func tableRules(t *testing.T, table string) map[string]int {
 			if c.Table.Name != table {
 				continue
 			}
+			if c.Name == "rawoutput" {
+				out[name+" "+c.Name] = countRules(t, tableFamily(family), table, c.Name)
+				continue
+			}
 			rules, err := conn.GetRules(c.Table, c)
 			require.NoError(t, err)
 			out[name+" "+c.Name] = len(rules)
 		}
 	}
 	return out
+}
+
+// countRules is how many rules chain of table, of family fam, holds.
+func countRules(t *testing.T, fam tableFamily, table, chain string) int {
+	t.Helper()
+	conn, err := netlink.Dial(unix.NETLINK_NETFILTER, nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	req, err := nftMsg(fam, unix.NFT_MSG_GETRULE, netlink.Dump, func(ae *netlink.AttributeEncoder) {
+		ae.String(unix.NFTA_RULE_TABLE, table)
+		ae.String(unix.NFTA_RULE_CHAIN, chain)
+	})
+	require.NoError(t, err)
+	msgs, err := conn.Execute(req)
+	require.NoError(t, err)
+	rules := 0
+	for _, m := range msgs {
+		if m.Header.Type == netlink.HeaderType(unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_NEWRULE) {
+			rules++
+		}
+	}
+	return rules
 }

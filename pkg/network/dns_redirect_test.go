@@ -27,11 +27,15 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"github.com/mdlayher/netlink"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -279,6 +283,75 @@ func TestRedirectChains_Order(t *testing.T) {
 	}
 }
 
+// The proxy's own queries' zone is a chain of its own, rawoutput, added once
+// the table is in, so the table's other chains are what they are without
+// it: a filter chain on
+// locally generated packets that runs last ahead of conntrack, whose two
+// rules, UDP and TCP, match the proxy's marked port-53 queries that nothing
+// has left untracked, and nothing else, read no address (so they hold for
+// IPv6 as they are), match the mark first, and put the flow in the zone in
+// its original direction. Encoded, the statement carries that direction as
+// the one byte the kernel reads, no other statement is encoded here, and
+// the library's encoder, which would leave the direction out, cannot be
+// handed this one unnoticed.
+func TestRedirectChains_OwnZone(t *testing.T) {
+	ownZone := ctOriginalZone(expr.CtKeyZONE, DNSProxyCtZone)
+	both := containerListeners{v4: net.IP(ContainerDNSIPv4.AsSlice()), v6: net.IP(ContainerDNSIPv6.AsSlice())}
+	for _, ipv6 := range []bool{false, true} {
+		for _, c := range redirectChains(ipv6, both) {
+			require.NotEqual(t, "rawoutput", c.name, "ipv6 %v: the zone's chain is no part of the table's install", ipv6)
+		}
+	}
+	raw := ownZoneChain(expr.CtKeyZONE)
+	require.Equal(t, "rawoutput", raw.name)
+	require.Equal(t, "filter", raw.kind)
+	require.EqualValues(t, unix.NF_INET_LOCAL_OUT, raw.hook)
+	require.EqualValues(t, -201, raw.priority,
+		"last ahead of conntrack (-200), so a host's own notrack or zone anywhere before it is seen")
+	require.Len(t, raw.rules, 2, "one rule for UDP and one for TCP")
+	for i, proto := range []byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
+		want := slices.Concat(markIs(DNSProxyFWMark), l4proto(proto), port(dstPort, 53), ctTracked(), ownZone)
+		require.Equal(t, want, raw.rules[i], "rule %d", i)
+	}
+
+	set := ownZone[len(ownZone)-1]
+	b, err := marshalExpr(familyInet, set)
+	require.NoError(t, err)
+	attrs, err := netlink.UnmarshalAttributes(b)
+	require.NoError(t, err)
+	require.Len(t, attrs, 2)
+	require.Equal(t, "ct\x00", string(attrs[0].Data))
+	data, err := netlink.UnmarshalAttributes(attrs[1].Data)
+	require.NoError(t, err)
+	got := map[uint16][]byte{}
+	for _, a := range data {
+		got[a.Type] = a.Data
+	}
+	require.Equal(t, map[uint16][]byte{
+		unix.NFTA_CT_KEY:       {0, 0, 0, unix.NFT_CT_ZONE},
+		unix.NFTA_CT_SREG:      {0, 0, 0, 1},
+		unix.NFTA_CT_DIRECTION: {ipCtDirOriginal},
+	}, got)
+	require.Equal(t, binaryutil.NativeEndian.PutUint16(DNSProxyCtZone), ownZone[0].(*expr.Immediate).Data)
+
+	require.IsType(t, ctZoneSet{}, set)
+	require.Panics(t, func() { _, _ = expr.Marshal(byte(familyInet), set) },
+		"the library's encoder would write this statement without its direction, and must not do so quietly")
+
+	// Every other expression is still the library's encoding, a ct statement
+	// that reads a key or sets another one included.
+	for _, other := range []expr.Any{
+		&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
+		&expr.Ct{Register: 1, SourceRegister: true, Key: expr.CtKeyMARK},
+	} {
+		want, err := expr.Marshal(byte(familyInet), other)
+		require.NoError(t, err)
+		b, err = marshalExpr(familyInet, other)
+		require.NoError(t, err)
+		require.Equal(t, want, b)
+	}
+}
+
 // A container DNS address's guard, in a table of its family: input drops
 // what arrives for it on an uplink, admits it on docker0, br-* and any
 // bridge, and drops it on anything else but lo; forward drops any packet for it; and neither reads
@@ -425,7 +498,7 @@ func TestOwnedAddrs_DockerBridgeUplinkWarned(t *testing.T) {
 // carry no such match.
 func TestRedirectChains_FamilyGated(t *testing.T) {
 	both := containerListeners{v4: net.IP(ContainerDNSIPv4.AsSlice()), v6: net.IP(ContainerDNSIPv6.AsSlice())}
-	for _, c := range redirectChains(true, both) {
+	for _, c := range append(redirectChains(true, both), ownZoneChain(expr.CtKeyZONE)) {
 		for i, rule := range c.rules {
 			var want byte
 			for _, e := range rule {
@@ -451,7 +524,7 @@ func TestRedirectChains_FamilyGated(t *testing.T) {
 			}
 		}
 	}
-	for _, c := range redirectChains(false, both) {
+	for _, c := range append(redirectChains(false, both), ownZoneChain(expr.CtKeyZONE)) {
 		for i, rule := range c.rules {
 			for _, e := range rule {
 				if m, ok := e.(*expr.Meta); ok && m.Key == expr.MetaKeyNFPROTO {

@@ -39,6 +39,12 @@ import (
 // queries so that the redirect's return rules can exempt them from it.
 const DNSProxyFWMark = 0xCA12
 
+// DNSProxyCtZone is the conntrack zone the DNS proxy's own marked queries
+// start their flows in (see ownZoneChain). Its number is the
+// mark's, which means nothing to the kernel: it only has to be one nothing
+// else in the network namespace puts DNS in.
+const DNSProxyCtZone = DNSProxyFWMark
+
 // MarkDNSProxySocket is a net Control function (Dialer.Control or
 // ListenConfig.Control) that stamps DNSProxyFWMark on the socket, so its
 // traffic matches the return exemptions in redirectChains instead of
@@ -75,7 +81,13 @@ const RedirectTable = "cargowall"
 // priority the order would hang on which table registered first, which
 // the kernel resolves newest first. The input guard filters at
 // NF_IP_PRI_FILTER; a drop anywhere is a drop, so its order is moot.
+// rawoutput has to run ahead of conntrack (NF_IP_PRI_CONNTRACK), where a
+// flow's zone is read. It runs last ahead of it, so that it sees whatever a
+// host's own chains decided for the packet first, at raw (NF_IP_PRI_RAW,
+// -300) or anywhere after: a notrack, which it leaves standing, or a zone of
+// the host's own, which stands by itself.
 const (
+	rawPriority    = -200 - 1
 	natPriority    = -100 - 1
 	filterPriority = 0
 )
@@ -238,11 +250,45 @@ func redirectChains(ipv6 bool, container containerListeners) []redirectChain {
 		{name: "output", kind: "nat", hook: unix.NF_INET_LOCAL_OUT, priority: natPriority, rules: output},
 		{name: "input", kind: "filter", hook: unix.NF_INET_LOCAL_IN, priority: filterPriority, rules: input},
 	}
-	if prerouting == nil {
-		return chains
+	if prerouting != nil {
+		chains = append(chains,
+			redirectChain{name: "prerouting", kind: "nat", hook: unix.NF_INET_PRE_ROUTING, priority: natPriority, rules: prerouting})
 	}
-	return append(chains,
-		redirectChain{name: "prerouting", kind: "nat", hook: unix.NF_INET_PRE_ROUTING, priority: natPriority, rules: prerouting})
+	return chains
+}
+
+// ownZoneChain is the redirect table's rawoutput chain, which installOwned
+// adds once the table is in: a filter hook on locally generated packets,
+// ahead of conntrack, where the proxy's own marked queries start their
+// flows in a conntrack zone of their own (see ctOriginalZone, whose key
+// key is). The output chain's return (redirectChains) alone does not keep
+// them apart from the DNS it redirects. A nat chain is asked only about the
+// packet that opens a conntrack entry, and an entry is found by addresses
+// and ports, never by the mark: a query sent from an
+// address and port a query of the other kind used within that one's
+// conntrack lifetime finds its entry and takes its binding, and the chain
+// is not asked. With a zone the two kinds never find each other's entries,
+// so each query gets the rule written for it. A packet the host has left
+// untracked is passed over (ctTracked): setting a zone would track it, and
+// with no entry it has none to share. One the host has already put in a
+// zone of its own keeps that zone, since the statement does nothing to it:
+// there the proxy's own queries share whatever the host's zone holds, as
+// they did before this chain existed. The mark is matched first, since the
+// chain sees every packet the machine sends and almost none carries it.
+//
+// The zone follows the mark, packet by packet. Every segment a marked
+// socket sends carries it. A reset the kernel sends for a connection whose
+// socket is already gone carries none, so conntrack looks for it outside
+// the zone and finds no entry: it leaves as an invalid packet, and the
+// connection's entry, closing by then, runs out on its own timer.
+func ownZoneChain(key expr.CtKey) redirectChain {
+	zone := ctOriginalZone(key, DNSProxyCtZone)
+	return redirectChain{
+		name: "rawoutput", kind: "filter", hook: unix.NF_INET_LOCAL_OUT, priority: rawPriority,
+		rules: udpAndTCP(func(proto []expr.Any) []expr.Any {
+			return slices.Concat(markIs(DNSProxyFWMark), proto, port(dstPort, 53), ctTracked(), zone)
+		}),
+	}
 }
 
 // DNSRedirect is the redirect. Once installed it keeps the netlink socket
@@ -273,6 +319,10 @@ type DNSRedirect struct {
 	// familyInet when zero, or one the kernel refuses when a test stands in
 	// for a kernel without inet tables.
 	inet tableFamily
+	// zoneKey is the ct key the proxy's own queries' zone is set by:
+	// NFT_CT_ZONE, or one the kernel refuses when a test stands in for a
+	// kernel without conntrack zones.
+	zoneKey expr.CtKey
 
 	mu     sync.Mutex
 	conn   *netlink.Conn // the socket that made the table, while installed
@@ -285,12 +335,15 @@ type DNSRedirect struct {
 	// ownerRefused remembers the kernel refusing the owner flag, so a second
 	// family's install does not ask again.
 	ownerRefused bool
+	// zoneRefused is why the kernel took no zone for the proxy's own
+	// queries, when the table went in without one.
+	zoneRefused error
 }
 
 // NewDNSRedirect returns a redirect to Install. Register its Teardown
 // first.
 func NewDNSRedirect(logger *slog.Logger) *DNSRedirect {
-	return &DNSRedirect{logger: logger, ownerFlag: nftTableFOwner, inet: familyInet}
+	return &DNSRedirect{logger: logger, ownerFlag: nftTableFOwner, inet: familyInet, zoneKey: expr.CtKeyZONE}
 }
 
 // Install installs the redirect table (see redirectChains): outbound DNS
@@ -301,7 +354,7 @@ func NewDNSRedirect(logger *slog.Logger) *DNSRedirect {
 // crossing a docker bridge.
 //
 // One transaction builds the table, so a failure leaves the host as it
-// was. It first replaces a table of the same name that no socket owns (add,
+// was; a second, once it is in, adds the proxy's own queries' zone. It first replaces a table of the same name that no socket owns (add,
 // delete, add: the first add makes the delete safe when there is none). A
 // table another live socket owns, such as a cargowall already running in
 // this network namespace, refuses that add, and Install fails. Once the
@@ -317,7 +370,10 @@ func NewDNSRedirect(logger *slog.Logger) *DNSRedirect {
 // will not take the inet table, for any reason but another process holding
 // the redirect (EPERM), gets the IPv4-only one, and IPv6Refused says why: an
 // IPv4 redirect is never lost to a part of the kernel only IPv6 needs. When
-// the ip table fails the same way, that is the error returned.
+// the ip table fails the same way, that is the error returned. And a kernel
+// that will not take the statement that sets the proxy's own queries' zone,
+// as one built without conntrack zones will not, gets the table without it
+// and a warning (see installOwned).
 func (r *DNSRedirect) Install(spec RedirectSpec) error {
 	var container containerListeners
 	if a := spec.ContainerIPv4; a.IsValid() {
@@ -362,7 +418,7 @@ func (r *DNSRedirect) Install(spec RedirectSpec) error {
 	r.conn, r.family, r.owned = conn, fam, owned
 	r.logger.Info("DNS redirect installed", "nftables_table", fam.String()+" "+RedirectTable, "owned", r.owned,
 		"ipv6", ipv6, "container_bridge_redirect", container.v4 != nil,
-		"container_bridge_redirect_ipv6", ipv6 && container.v6 != nil)
+		"container_bridge_redirect_ipv6", ipv6 && container.v6 != nil, "own_queries_zone", r.zoneRefused == nil)
 	r.mu.Unlock()
 
 	// Purge DNS flow state predating the redirect — nat verdicts are
@@ -431,7 +487,16 @@ func (r *DNSRedirect) installFamily(fam tableFamily, ipv6 bool, container contai
 }
 
 // installOwned installs the table as family fam, owned unless the kernel
-// refuses the flag, which it then is not asked for again.
+// refuses the flag, which it then is not asked for again, and then adds
+// the proxy's own queries' zone (ownZoneChain) in a transaction of its own,
+// on the socket that made the table. Apart from the install, so that the
+// kernel's refusal of that one statement, as a kernel built without
+// conntrack zones refuses it, is taken for nothing else: by then the family
+// and the owner flag are settled, which a kernel can refuse with the same
+// errno. A refusal costs only the zone. The table stands as it went in, as
+// it did before there was a zone, with a warning. Until the second
+// transaction commits the proxy's own queries share entries as they did
+// then; Install's flush, which follows, deletes whatever that left.
 func (r *DNSRedirect) installOwned(fam tableFamily, ipv6 bool, container containerListeners) (*netlink.Conn, bool, error) {
 	var chains []netlink.Message
 	for _, c := range redirectChains(ipv6, container) {
@@ -446,12 +511,32 @@ func (r *DNSRedirect) installOwned(fam tableFamily, ipv6 bool, container contain
 		flag = 0
 	}
 	conn, owned, refused, err := installOwnedTable(fam, RedirectTable, flag, chains)
-	if refused != nil && err == nil {
+	if err != nil {
+		return conn, owned, err
+	}
+	if refused != nil {
 		r.ownerRefused = true
 		r.logger.Info("The kernel refused an owned DNS redirect table (owned tables need 5.12), so it went in unowned: "+
 			"if cargowall dies without tearing it down, it stays until the next run replaces it", "refusal", refused)
 	}
-	return conn, owned, err
+	zone, zoneRefused := chainMsgs(fam, RedirectTable, ownZoneChain(r.zoneKey))
+	if zoneRefused == nil {
+		// The socket is the redirect's from here on, so what a refusal
+		// leaves queued on it is read off (transactKeep).
+		zoneRefused = transactKeep(conn, zone)
+	}
+	if r.zoneRefused = zoneRefused; zoneRefused != nil {
+		// Only EOPNOTSUPP says what is missing. Anything else is reported
+		// as it is.
+		hint := ""
+		if errors.Is(zoneRefused, unix.EOPNOTSUPP) {
+			hint = " (the kernel is built without CONFIG_NF_CONNTRACK_ZONES)"
+		}
+		r.logger.Warn("No conntrack zone for the DNS proxy's own queries"+hint+", so they share conntrack entries "+
+			"with the DNS the redirect sends to the proxy: a query sent from an address and port the other kind "+
+			"used moments before takes that one's path instead of its own", "refusal", zoneRefused)
+	}
+	return conn, owned, nil
 }
 
 // installOwnedTable installs table of family fam with chains (installTable),

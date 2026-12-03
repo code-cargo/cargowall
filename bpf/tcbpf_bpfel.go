@@ -21,6 +21,12 @@ type TcBpfLpmVal struct {
 	Pad          uint8
 }
 
+type TcBpfOnlinkKeyV6 struct {
+	_         structs.HostLayout
+	Prefixlen uint32
+	Ip        [16]uint8
+}
+
 type TcBpfPortKey struct {
 	_        structs.HostLayout
 	Ip       uint32
@@ -94,6 +100,7 @@ const (
 	TcBpfMapMapEvents             = "map_events"
 	TcBpfMapMapMidstreamSeen      = "map_midstream_seen"
 	TcBpfMapMapMidstreamSeenV6    = "map_midstream_seen_v6"
+	TcBpfMapMapOnlinkV6           = "map_onlink_v6"
 	TcBpfMapMapPorts              = "map_ports"
 	TcBpfMapMapPortsV6            = "map_ports_v6"
 	TcBpfMapMapSockPid            = "map_sock_pid"
@@ -110,6 +117,7 @@ const (
 	TcBpfProgCwTcEgress           = "cw_tc_egress"
 	TcBpfProgCwTcIngress          = "cw_tc_ingress"
 	TcBpfVarBtfAnchorBlockedEvent = "btf_anchor_blocked_event"
+	TcBpfVarBtfAnchorIcmp6Detail  = "btf_anchor_icmp6_detail"
 	TcBpfVarBtfAnchorIcmpDetail   = "btf_anchor_icmp_detail"
 	TcBpfVarStepRulesEnabled      = "step_rules_enabled"
 )
@@ -177,6 +185,7 @@ type TcBpfMapSpecs struct {
 	MapEvents          *ebpf.MapSpec `ebpf:"map_events"`
 	MapMidstreamSeen   *ebpf.MapSpec `ebpf:"map_midstream_seen"`
 	MapMidstreamSeenV6 *ebpf.MapSpec `ebpf:"map_midstream_seen_v6"`
+	MapOnlinkV6        *ebpf.MapSpec `ebpf:"map_onlink_v6"`
 	MapPorts           *ebpf.MapSpec `ebpf:"map_ports"`
 	MapPortsV6         *ebpf.MapSpec `ebpf:"map_ports_v6"`
 	MapSockPid         *ebpf.MapSpec `ebpf:"map_sock_pid"`
@@ -192,6 +201,7 @@ type TcBpfMapSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type TcBpfVariableSpecs struct {
 	BtfAnchorBlockedEvent *ebpf.VariableSpec `ebpf:"btf_anchor_blocked_event"`
+	BtfAnchorIcmp6Detail  *ebpf.VariableSpec `ebpf:"btf_anchor_icmp6_detail"`
 	BtfAnchorIcmpDetail   *ebpf.VariableSpec `ebpf:"btf_anchor_icmp_detail"`
 	StepRulesEnabled      *ebpf.VariableSpec `ebpf:"step_rules_enabled"`
 }
@@ -224,6 +234,7 @@ type TcBpfMaps struct {
 	MapEvents          *ebpf.Map `ebpf:"map_events"`
 	MapMidstreamSeen   *ebpf.Map `ebpf:"map_midstream_seen"`
 	MapMidstreamSeenV6 *ebpf.Map `ebpf:"map_midstream_seen_v6"`
+	MapOnlinkV6        *ebpf.Map `ebpf:"map_onlink_v6"`
 	MapPorts           *ebpf.Map `ebpf:"map_ports"`
 	MapPortsV6         *ebpf.Map `ebpf:"map_ports_v6"`
 	MapSockPid         *ebpf.Map `ebpf:"map_sock_pid"`
@@ -244,6 +255,7 @@ func (m *TcBpfMaps) Close() error {
 		m.MapEvents,
 		m.MapMidstreamSeen,
 		m.MapMidstreamSeenV6,
+		m.MapOnlinkV6,
 		m.MapPorts,
 		m.MapPortsV6,
 		m.MapSockPid,
@@ -260,6 +272,7 @@ func (m *TcBpfMaps) Close() error {
 // It can be passed to LoadTcBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type TcBpfVariables struct {
 	BtfAnchorBlockedEvent *ebpf.Variable `ebpf:"btf_anchor_blocked_event"`
+	BtfAnchorIcmp6Detail  *ebpf.Variable `ebpf:"btf_anchor_icmp6_detail"`
 	BtfAnchorIcmpDetail   *ebpf.Variable `ebpf:"btf_anchor_icmp_detail"`
 	StepRulesEnabled      *ebpf.Variable `ebpf:"step_rules_enabled"`
 }

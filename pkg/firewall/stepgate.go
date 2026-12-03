@@ -370,8 +370,7 @@ func (f *FirewallImpl) removeCarveLocked(policy uint32, c carve) {
 		var network [16]byte
 		copy(network[:], c.jd.net.IP.To16())
 		keys = append(keys, bpf.RuleKeyV6(policy, uint32(ones), network))
-		denied, _ := stripICMPForV6(c.denied)
-		for _, pp := range denied {
+		for _, pp := range c.denied {
 			keys = append(keys, bpf.RulePortKeyV6(policy, network, pp.Port, pp.Proto, hostBits))
 		}
 	}

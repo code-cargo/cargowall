@@ -196,7 +196,16 @@ func (e *BpfBlockedEvent) IsProtocolBlock() bool {
 // quoted source and destination port, all in network byte order). Nil when
 // the event carries none.
 func icmpDetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
-	if e.IpVersion == 6 || e.IpProto != 1 || e.Flags&BpfEventFlagICMP == 0 {
+	if e.Flags&BpfEventFlagICMP == 0 {
+		return nil
+	}
+	if e.IpVersion == 6 {
+		if e.IpProto != 58 {
+			return nil
+		}
+		return icmp6DetailFromEvent(e)
+	}
+	if e.IpProto != 1 {
 		return nil
 	}
 	b := e.SrcIp6
@@ -211,6 +220,28 @@ func icmpDetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
 			q.PortsRead = true
 			q.SrcPort = binary.BigEndian.Uint16(b[12:14])
 			q.DstPort = binary.BigEndian.Uint16(b[14:16])
+		}
+		d.TriggeredBy = q
+	}
+	return d
+}
+
+// icmp6DetailFromEvent decodes the ICMPv6 detail cw_tc_egress wrote over an
+// IPv6 protocol block's SrcIp and DstIp (struct icmp6_detail in tcbpf.c:
+// type, code, the quoted bits, the quoted next header, quoted source and
+// destination port in network byte order). The quote's addresses aren't
+// carried.
+func icmp6DetailFromEvent(e *BpfBlockedEvent) *ICMPDetail {
+	var b [8]byte
+	binary.NativeEndian.PutUint32(b[0:4], e.SrcIp) // the struct's own bytes, as the kernel wrote them
+	binary.NativeEndian.PutUint32(b[4:8], e.DstIp)
+	d := &ICMPDetail{V6: true, Type: b[0], Code: b[1], Name: icmp6Name(b[0], b[1])}
+	if b[2]&icmpQuoted != 0 {
+		q := &ICMPQuotedPacket{Protocol: getProtocolName(b[3])}
+		if b[2]&icmpQuotedPorts != 0 {
+			q.PortsRead = true
+			q.SrcPort = binary.BigEndian.Uint16(b[4:6])
+			q.DstPort = binary.BigEndian.Uint16(b[6:8])
 		}
 		d.TriggeredBy = q
 	}

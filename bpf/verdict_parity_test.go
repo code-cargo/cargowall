@@ -118,8 +118,10 @@ func verdictParity(t *testing.T, stepRules bool) map[string]bool {
 		{"IPv6 behind routing ext header", craftIPv6ExtHdrTCP(t, "2001:db8::1", 443, ipprotoRouting)},
 		{"IPv6 UDP denied", craftIPv6UDP(t, "2001:db8::1", 9999)},
 		{"IPv6 multicast", craftIPv6Multicast(t)},
-		{"IPv6 ICMPv6 NDP", craftICMPv6NDP(t)},
-		{"IPv6 fragmented ICMPv6 non-first", craftIPv6FragmentedICMPv6(t, false)},
+		// ICMPv6 that always passes, at both. Other ICMPv6 is judged at TC
+		// and carved out at the cgroup hook, as ICMP is on IPv4, so it has
+		// no parity to keep: TestICMPv6CarvedAtCgroupJudgedAtTC pins that.
+		{"IPv6 ICMPv6 NDP to link-local", craftICMPv6NDP(t)},
 		{"ARP (non-IP)", craftARP(t)},
 	}
 
@@ -167,4 +169,24 @@ func loadOriginObjectsSharing(t *testing.T, tcObjs *TcBpfObjects) *OriginBpfObje
 	}), "origin collection must load against the tcbpf rule maps")
 	t.Cleanup(func() { objs.Close() })
 	return &objs
+}
+
+// ICMPv6 off the link is judged at TC by its destination's rules and carved
+// out at the cgroup hook, which never denies it, as ICMP is on IPv4: the
+// hook only records it, for TC's event to join.
+func TestICMPv6CarvedAtCgroupJudgedAtTC(t *testing.T) {
+	requireBPF(t)
+	tcObjs := loadBPFObjectsStepRules(t, false)
+	originObjs := loadOriginObjectsSharing(t, tcObjs)
+	require.NoError(t, tcObjs.MapDefaultAction.Put(uint32(0), uint8(0)))
+	require.NoError(t, tcObjs.MapAuditMode.Put(uint32(0), uint8(0)))
+	require.NoError(t, originObjs.MapOriginConfig.Put(uint32(0), uint8(originModeEnforce)))
+	for _, pkt := range [][]byte{craftIPv6FragmentedICMPv6To(t, "2001:db8::1", false), craftICMPv6To(t, "2001:db8::1", 128, 0, nil)} {
+		tcRet, _, err := tcObjs.CwTcEgress.Test(pkt)
+		require.NoError(t, err)
+		cgRet, _, err := originObjs.CwCgEgress.Test(pkt)
+		require.NoError(t, err)
+		require.Equal(t, uint32(tcActShot), tcRet, "judged, and denied, at TC")
+		require.Equal(t, uint32(1), cgRet, "carved out at the cgroup hook")
+	}
 }

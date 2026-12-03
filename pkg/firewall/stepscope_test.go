@@ -31,11 +31,9 @@ import (
 
 // AddPolicyIP runs its scope once the write is admitted, whole, and before
 // any of it is written: a write the budget refuses, or the gate withholds,
-// or that writes nothing, scopes nothing; one whose scope fails writes
-// nothing and is refunded.
+// scopes nothing; one whose scope fails writes nothing and is refunded.
 func TestAddPolicyIP_ScopesBetweenAdmissionAndWrite(t *testing.T) {
 	p := func(n uint16) config.Port { return config.Port{Port: n, Protocol: config.ProtocolTCP} }
-	icmp := []config.Port{{Port: 0, Protocol: config.ProtocolICMP}}
 	scopes := 0
 	empty := func(t *testing.T, maps stepTestMaps) func() error {
 		return func() error {
@@ -79,7 +77,6 @@ func TestAddPolicyIP_ScopesBetweenAdmissionAndWrite(t *testing.T) {
 	}{
 		{"the budget refuses it", func(fw *FirewallImpl) { fw.steps.setBudget(0) }, testIPv4(10, 2), tcp443, ErrStepBudget},
 		{"the gate withholds it", func(fw *FirewallImpl) { fw.jobDenies = jobCIDRDenies(resolvedDeny("10.0.0.0/8")) }, testIPv4(10, 3), tcp443, nil},
-		{"it writes nothing", func(*FirewallImpl) {}, testIPv6(10, 4), icmp, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fw, _ := newStepTestFirewall(ruleMapEntries, nil)

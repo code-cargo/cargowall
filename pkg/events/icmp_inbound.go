@@ -84,16 +84,23 @@ func hasOwner(a *AuditEvent) bool {
 }
 
 // kernelICMPAnswer reports whether a denied ICMP packet is the kernel
-// answering a packet that arrived, which is not reported as the job's
-// denial, as TCP's RST and SYN-ACK answers to inbound traffic are not. The
+// answering a packet that arrived, or its own neighbour discovery, which is
+// not reported as the job's denial, as TCP's RST and SYN-ACK answers to inbound traffic are not. The
 // datapath treats it as any denial: dropped under enforcement, passed under
 // an auditing policy, where it writes no would-block either (the owner's
 // decision, 2026-11-30). It is when all of these hold:
 //
-//   - the event says what it was (d), and its type is a reply (0, 14, 16,
-//     18, 43) or an error (3, 4, 5, 11, 12);
-//   - its socket has the kernel's ICMP socket's shape (an AF_INET raw ICMP
-//     socket, BpfEventFlagICMPRawSock), a fact read from the packet in the
+//   - the event says what it was (d), and its type is a reply or an error:
+//     for ICMP, replies 0, 14, 16, 18, 43 and errors 3, 4, 5, 11, 12; for
+//     ICMPv6, echo reply 129 and errors 1-4 (d.Kind); or ICMPv6 neighbour
+//     discovery (133-137), which reaches here only to a destination off the
+//     uplink's link (on it, it passes unjudged): the kernel's unicast probe
+//     goes only to a neighbour something already sent to, whose own packet
+//     is judged and reported, and its advertisement answers a solicitation
+//     that arrived, so neither is the job's;
+//   - its socket has the kernel's ICMP socket's shape (a raw ICMP socket
+//     of its family, AF_INET or AF_INET6, BpfEventFlagICMPRawSock), a fact
+//     read from the packet in the
 //     kernel: a forwarded packet has no socket at TC, and a frame written
 //     on an AF_PACKET socket has another family;
 //   - that socket has no owner recorded (no pid, no step tag), where every
@@ -102,9 +109,11 @@ func hasOwner(a *AuditEvent) bool {
 //     restore an evicted owner from the flow's origin record, still none
 //     (hasOwner).
 //
-// Anything else is a protocol block as before: a request (8, 10, 13, 15,
-// 17, 42) or another type, an unreadable type, any packet without the
-// flag, an owned one. Limits:
+// Anything else is a protocol block as before: a request (ICMP 8, 10, 13,
+// 15, 17, 42; ICMPv6 128) or another type, an unreadable type, any packet
+// without the flag (a forwarded or AF_PACKET neighbour-discovery packet
+// included), an owned one (a process's crafted neighbour discovery
+// included). Limits:
 //
 //   - Reported as blocks: a container's own kernel's answers, which reach
 //     this host's TC forwarded, with no socket; and a non-first fragment of
@@ -117,7 +126,8 @@ func hasOwner(a *AuditEvent) bool {
 //     and dies with the socket, would remove this one); and the
 //     host's own answer to a packet whose source address a sender forged
 //     (a container has CAP_NET_RAW by default), which carries bytes that
-//     sender chose to the forged address. Under enforcement each of these
+//     sender chose to the forged address; and neighbour discovery a
+//     process crafts on such a raw socket. Under enforcement each of these
 //     is dropped and unreported; under an auditing policy it leaves the
 //     machine and is unreported. The owner accepted that trade for audit
 //     mode on 2026-11-30.
@@ -125,8 +135,8 @@ func kernelICMPAnswer(d *ICMPDetail, flags uint8, socketless, ownersComplete boo
 	if d == nil || !ownersComplete || !socketless || flags&BpfEventFlagICMPRawSock == 0 {
 		return false
 	}
-	kind := ClassifyICMP(d.Type)
-	return kind == ICMPReply || kind == ICMPError
+	kind := d.Kind()
+	return kind == ICMPReply || kind == ICMPError || kind == ICMPNeighbourDiscovery
 }
 
 // inboundICMPAnswerDestinations is how many destinations the unreported
@@ -148,12 +158,16 @@ type inboundICMPLog struct {
 // dropped and an auditing policy passed, and whose display name display
 // resolves only for a line that is written.
 func (l *inboundICMPLog) report(src, dst string, display func() string, enforced bool, d *ICMPDetail, logger *slog.Logger) {
-	msg := "ICMP reply to inbound traffic dropped"
+	what := "ICMP reply to inbound traffic"
+	if d.Kind() == ICMPNeighbourDiscovery {
+		what = "ICMPv6 neighbour discovery to a destination off the link"
+	}
+	msg := what + " dropped"
 	if enforced {
 		l.dropped.Add(1)
 	} else {
 		l.passed.Add(1)
-		msg = "ICMP reply to inbound traffic passed (audit mode)"
+		msg = what + " passed (audit mode)"
 	}
 	level := slog.LevelDebug
 	overflow := false
@@ -182,7 +196,7 @@ func (l *inboundICMPLog) report(src, dst string, display func() string, enforced
 	}
 	attrs := append([]any{
 		"src", src, "dst", display(), "dst_ip", dst,
-		"kind", ClassifyICMP(d.Type).String(),
+		"kind", d.Kind().String(),
 	}, icmpLogAttrs(d)...)
 	attrs = append(attrs, "denial", false)
 	logger.Log(ctx, level, msg, attrs...)

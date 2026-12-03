@@ -505,7 +505,7 @@ func startCargoWall(cmd *StartCmd, hooks *StartHooks, teardowns *teardownList) e
 			defer l.Close()
 		}
 	}
-	icmpHook := attachICMPSenders(&objs, shape, logger) // ping and raw socket owners, optional
+	icmpHook := attachICMPSenders(&objs, shape, ifname, logger) // on-link IPv6 prefixes; ping and raw socket owners, optional
 	defer icmpHook.Close()
 
 	// Step attribution: tag processes/sockets with the workflow step that

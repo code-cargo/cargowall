@@ -99,6 +99,12 @@ type OriginBpfLpmVal struct {
 	Pad          uint8
 }
 
+type OriginBpfOnlinkKeyV6 struct {
+	_         structs.HostLayout
+	Prefixlen uint32
+	Ip        [16]uint8
+}
+
 type OriginBpfOriginSeenKey struct {
 	_         structs.HostLayout
 	Cookie    uint64
@@ -172,6 +178,7 @@ const (
 	OriginBpfMapMapL7Stats           = "map_l7_stats"
 	OriginBpfMapMapLocalNets         = "map_local_nets"
 	OriginBpfMapMapLocalNetsV6       = "map_local_nets_v6"
+	OriginBpfMapMapOnlinkV6          = "map_onlink_v6"
 	OriginBpfMapMapOriginConfig      = "map_origin_config"
 	OriginBpfMapMapOriginEvents      = "map_origin_events"
 	OriginBpfMapMapOriginSeen        = "map_origin_seen"
@@ -251,6 +258,7 @@ type OriginBpfMapSpecs struct {
 	MapL7Stats       *ebpf.MapSpec `ebpf:"map_l7_stats"`
 	MapLocalNets     *ebpf.MapSpec `ebpf:"map_local_nets"`
 	MapLocalNetsV6   *ebpf.MapSpec `ebpf:"map_local_nets_v6"`
+	MapOnlinkV6      *ebpf.MapSpec `ebpf:"map_onlink_v6"`
 	MapOriginConfig  *ebpf.MapSpec `ebpf:"map_origin_config"`
 	MapOriginEvents  *ebpf.MapSpec `ebpf:"map_origin_events"`
 	MapOriginSeen    *ebpf.MapSpec `ebpf:"map_origin_seen"`
@@ -306,6 +314,7 @@ type OriginBpfMaps struct {
 	MapL7Stats       *ebpf.Map `ebpf:"map_l7_stats"`
 	MapLocalNets     *ebpf.Map `ebpf:"map_local_nets"`
 	MapLocalNetsV6   *ebpf.Map `ebpf:"map_local_nets_v6"`
+	MapOnlinkV6      *ebpf.Map `ebpf:"map_onlink_v6"`
 	MapOriginConfig  *ebpf.Map `ebpf:"map_origin_config"`
 	MapOriginEvents  *ebpf.Map `ebpf:"map_origin_events"`
 	MapOriginSeen    *ebpf.Map `ebpf:"map_origin_seen"`
@@ -332,6 +341,7 @@ func (m *OriginBpfMaps) Close() error {
 		m.MapL7Stats,
 		m.MapLocalNets,
 		m.MapLocalNetsV6,
+		m.MapOnlinkV6,
 		m.MapOriginConfig,
 		m.MapOriginEvents,
 		m.MapOriginSeen,

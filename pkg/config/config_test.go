@@ -3861,19 +3861,19 @@ func TestLoadersValidation(t *testing.T) {
 			wantErr: "ICMP",
 		},
 
-		// ----- ICMP on IPv6 CIDR rejected -----
+		// ----- ICMP on an IPv6 CIDR: allowed, it allows ICMPv6 -----
 		{
-			name: "LoadConfig: ICMP on IPv6 CIDR rejected",
+			name: "LoadConfig: ICMP on IPv6 CIDR accepted",
 			setup: func(t *testing.T, cm *Manager) error {
 				return cm.LoadConfig(writeJSONConfig(t, `{
 					"defaultAction": "deny",
 					"rules": [{"type": "cidr", "value": "2001:db8::/32", "ports": [{"port": 0, "protocol": "icmp"}], "action": "allow"}]
 				}`))
 			},
-			wantErr: "IPv4-only",
+			wantErr: "",
 		},
 		{
-			name: "LoadConfigFromCargoWall: ICMP on IPv6 CIDR rejected",
+			name: "LoadConfigFromCargoWall: ICMP on IPv6 CIDR accepted",
 			setup: func(t *testing.T, cm *Manager) error {
 				return cm.LoadConfigFromCargoWall(&cargowallv1pb.CargoWallPolicy{
 					DefaultAction: datapb.CargoWallActionType_CARGO_WALL_ACTION_TYPE_DENY,
@@ -3887,7 +3887,7 @@ func TestLoadersValidation(t *testing.T) {
 					}},
 				})
 			},
-			wantErr: "IPv4-only",
+			wantErr: "",
 		},
 
 		// ----- Hostname value case normalization: every loader lowercases -----

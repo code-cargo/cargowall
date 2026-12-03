@@ -19,9 +19,10 @@ import "fmt"
 // ICMPDetail is what a denied ICMPv4 packet was: its type and code, and for
 // an error, the packet it answers.
 type ICMPDetail struct {
+	V6   bool   `json:"icmpv6,omitempty"` // an ICMPv6 message, whose types are ICMPv6's
 	Type uint8  `json:"type"`
 	Code uint8  `json:"code"`
-	Name string `json:"name"` // short name of the type (and code), see icmpName
+	Name string `json:"name"` // short name of the type (and code), see icmpName and icmp6Name
 	// TriggeredBy is the packet an ICMP error answers, quoted inside it,
 	// with its own source and destination: on this host's egress, a packet
 	// the host received, so Src is the remote side and Dst this host.
@@ -31,8 +32,8 @@ type ICMPDetail struct {
 // ICMPQuotedPacket is the packet an ICMP error answers, as it travelled.
 type ICMPQuotedPacket struct {
 	Protocol string `json:"protocol"`
-	SrcIP    string `json:"src_ip"`
-	DstIP    string `json:"dst_ip"`
+	SrcIP    string `json:"src_ip,omitempty"` // empty for ICMPv6, whose detail has no room for them
+	DstIP    string `json:"dst_ip,omitempty"`
 	// PortsRead is whether the kernel read the TCP or UDP ports (the quote
 	// reached them, and the packet was a first fragment), so that ports read
 	// as 0 are told from ports not read.
@@ -45,6 +46,12 @@ type ICMPQuotedPacket struct {
 // "UDP 203.0.113.7:41641 -> 10.1.0.118:5353", without ports when none were
 // read.
 func (q ICMPQuotedPacket) String() string {
+	if q.SrcIP == "" && q.DstIP == "" {
+		if !q.PortsRead {
+			return q.Protocol
+		}
+		return fmt.Sprintf("%s port %d -> port %d", q.Protocol, q.SrcPort, q.DstPort)
+	}
 	if !q.PortsRead {
 		return fmt.Sprintf("%s %s -> %s", q.Protocol, q.SrcIP, q.DstIP)
 	}
@@ -59,6 +66,10 @@ const (
 	ICMPRequest                 // 8, 10, 13, 15, 17, 42: echo, router solicitation, timestamp, information, address mask, extended echo requests
 	ICMPReply                   // 0, 14, 16, 18, 43: the replies to those (router solicitation's answer, 9, is other)
 	ICMPError                   // answers a packet it quotes: unreachable, source quench, redirect, time exceeded, parameter problem
+	// ICMPNeighbourDiscovery is ICMPv6 neighbour discovery (133-137), how
+	// a host keeps its link working: router solicitation and
+	// advertisement, neighbour solicitation and advertisement, redirect.
+	ICMPNeighbourDiscovery
 )
 
 func (k ICMPKind) String() string {
@@ -69,6 +80,8 @@ func (k ICMPKind) String() string {
 		return "reply"
 	case ICMPError:
 		return "error"
+	case ICMPNeighbourDiscovery:
+		return "neighbour-discovery"
 	default:
 		return "other"
 	}
@@ -126,6 +139,73 @@ var unreachableCodeNames = map[uint8]string{
 	9:  "net-prohibited",
 	10: "host-prohibited",
 	13: "communication-prohibited",
+}
+
+// Kind is what the message is to its exchange, by its family's types.
+func (d *ICMPDetail) Kind() ICMPKind {
+	if d.V6 {
+		return ClassifyICMPv6(d.Type)
+	}
+	return ClassifyICMP(d.Type)
+}
+
+// ClassifyICMPv6 is ClassifyICMP for ICMPv6 (RFC 4443, 4861): echo request
+// (128) is a request, echo reply (129) a reply, destination unreachable,
+// packet too big, time exceeded and parameter problem (1-4) errors, and
+// 133-137 neighbour discovery. The rest are other.
+func ClassifyICMPv6(icmpType uint8) ICMPKind {
+	switch icmpType {
+	case 128:
+		return ICMPRequest
+	case 129:
+		return ICMPReply
+	case 1, 2, 3, 4:
+		return ICMPError
+	case 133, 134, 135, 136, 137:
+		return ICMPNeighbourDiscovery
+	default:
+		return ICMPOther
+	}
+}
+
+// icmp6TypeNames are the ICMPv6 types' short names (RFC 4443, 4861).
+var icmp6TypeNames = map[uint8]string{
+	1:   "destination-unreachable",
+	2:   "packet-too-big",
+	3:   "time-exceeded",
+	4:   "parameter-problem",
+	128: "echo-request",
+	129: "echo-reply",
+	133: "router-solicitation",
+	134: "router-advertisement",
+	135: "neighbor-solicitation",
+	136: "neighbor-advertisement",
+	137: "redirect",
+}
+
+// unreachable6CodeNames name ICMPv6 destination-unreachable's codes
+// (RFC 4443).
+var unreachable6CodeNames = map[uint8]string{
+	0: "no-route",
+	1: "admin-prohibited",
+	2: "beyond-scope",
+	3: "address-unreachable",
+	4: "port-unreachable",
+	5: "source-policy-failed",
+	6: "reject-route",
+}
+
+// icmp6Name is icmpName for ICMPv6.
+func icmp6Name(icmpType, code uint8) string {
+	if icmpType == 1 {
+		if n, ok := unreachable6CodeNames[code]; ok {
+			return n
+		}
+	}
+	if n, ok := icmp6TypeNames[icmpType]; ok {
+		return n
+	}
+	return fmt.Sprintf("type-%d", icmpType)
 }
 
 // icmpName is an ICMPv4 message's short name: destination-unreachable's

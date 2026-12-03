@@ -207,12 +207,13 @@ func TestAddPolicyIP_WritesItsPolicyAlone(t *testing.T) {
 		assert.Empty(t, entriesOf(t, maps[m], bpf.PolicyJob), "%s: a step write reached the job's policy", m)
 	}
 
-	// ICMP-only on IPv6 writes nothing (ICMPv6 is always allowed), and
-	// charges nothing.
+	// ICMP-only on IPv6 writes its entries as on IPv4 (ICMPv6 is judged
+	// under the ICMP key), and charges them.
 	_, err = fw.AddPolicyIP(7, net.ParseIP("2606:2800:220:1::2"), []config.Port{config.PortICMP}, nil)
 	require.NoError(t, err)
-	assert.Len(t, maps[ruleMapCIDRsV6].store, 1)
-	assert.Equal(t, 1, fw.steps.used(ruleMapCIDRsV6))
+	assert.Len(t, maps[ruleMapCIDRsV6].store, 2)
+	assert.Equal(t, 2, fw.steps.used(ruleMapCIDRsV6))
+	assert.Equal(t, 1, fw.steps.used(ruleMapPortsV6))
 }
 
 // Each (policy, IP) accumulates on its own: one policy's all-ports grant

@@ -183,8 +183,9 @@ func bpfDecideV4(cidrs, ports *mockMap, ip net.IP, port uint16, proto uint8, def
 	return defaultAllow
 }
 
-// bpfDecideV6 mirrors bpfDecideV4 for the IPv6 data path (TCP/UDP; ICMPv6 is
-// unconditionally allowed by BPF before the maps are consulted).
+// bpfDecideV6 mirrors bpfDecideV4 for the IPv6 data path. ICMPv6 is looked
+// up under the ICMP key (verdict.h, verdict_allowed_v6), so pass protoICMP
+// for it.
 func bpfDecideV6(cidrs, ports *mockMap, ip net.IP, port uint16, proto uint8, defaultAllow bool) bool {
 	ip16 := ip.To16()
 	masked := func(ones int) (out [16]byte) {
@@ -662,18 +663,6 @@ func TestExpandPorts_MixedICMPAndTCP(t *testing.T) {
 	assert.True(t, known)
 }
 
-func TestStripICMPForV6_NilInput(t *testing.T) {
-	filtered, dropped := stripICMPForV6(nil)
-	assert.Nil(t, filtered)
-	assert.False(t, dropped)
-}
-
-func TestStripICMPForV6_EmptyInput(t *testing.T) {
-	filtered, dropped := stripICMPForV6([]portProto{})
-	assert.Empty(t, filtered)
-	assert.False(t, dropped)
-}
-
 // --- UpdateAllowlistTC ICMP rules ---
 
 func TestUpdateAllowlistTC_ICMPRule_WritesICMPPortEntry(t *testing.T) {
@@ -719,21 +708,36 @@ func TestUpdateAllowlistTC_IPv4Wildcard_ICMPOnly(t *testing.T) {
 	assert.Equal(t, protoICMP, pKey.Proto)
 }
 
-// --- IPv6 ICMP filtering (hostname → v6 blackhole guard) ---
+// --- IPv6 ICMP: written as on IPv4, judged under the ICMP key ---
 
-func TestAddIP_IPv6_ICMPOnly_SkipsWrites(t *testing.T) {
-	fw, mocks := newTestFirewall()
+// An ICMP-only IPv6 rule allows ICMPv6 and nothing else; a TCP-only one does
+// not allow ICMPv6.
+func TestAddIP_IPv6_ICMPOnly_AllowsICMPv6Only(t *testing.T) {
+	fw, mocks := newStatefulTestFirewall()
+	v6 := net.ParseIP("2001:db8::1")
 
-	added, err := fw.AddIP(net.ParseIP("2001:db8::1"), config.ActionAllow, []config.Port{config.PortICMP})
+	added, err := fw.AddIP(v6, config.ActionAllow, []config.Port{config.PortICMP})
 	require.NoError(t, err)
-	assert.False(t, added, "ICMP-only v6 rule should not produce a BPF write")
-	assert.Empty(t, mocks["cidrsV6"].updates, "no v6 LPM entry for ICMP-only rule")
-	assert.Empty(t, mocks["portsV6"].updates, "no v6 port-map entry for ICMP-only rule")
-	_, tracked := fw.ipPorts["2001:db8::1"]
-	assert.False(t, tracked, "ipPorts must not track an IP with no BPF state")
+	assert.True(t, added)
+	require.Len(t, mocks["cidrsV6"].updates, 1)
+	assert.Equal(t, uint8(1), mocks["cidrsV6"].updates[0].value.(*bpf.TcBpfLpmVal).PortSpecific)
+	require.Len(t, mocks["portsV6"].updates, 1)
+	pKey := mocks["portsV6"].updates[0].key.(*bpf.TcBpfRulePortKeyV6)
+	assert.Equal(t, uint16(0), pKey.Port)
+	assert.Equal(t, protoICMP, pKey.Proto)
+
+	assert.True(t, bpfDecideV6(mocks["cidrsV6"], mocks["portsV6"], v6, 0, protoICMP, false), "ICMPv6 allowed")
+	assert.False(t, bpfDecideV6(mocks["cidrsV6"], mocks["portsV6"], v6, 443, protoTCP, false), "TCP not")
+	assert.False(t, bpfDecideV6(mocks["cidrsV6"], mocks["portsV6"], v6, 53, protoUDP, false), "UDP not")
+
+	other := net.ParseIP("2001:db8::2")
+	_, err = fw.AddIP(other, config.ActionAllow, []config.Port{{Port: 443, Protocol: config.ProtocolTCP}})
+	require.NoError(t, err)
+	assert.True(t, bpfDecideV6(mocks["cidrsV6"], mocks["portsV6"], other, 443, protoTCP, false))
+	assert.False(t, bpfDecideV6(mocks["cidrsV6"], mocks["portsV6"], other, 0, protoICMP, false), "a TCP-only rule does not allow ICMPv6")
 }
 
-func TestAddIP_IPv6_MixedICMPAndTCP_DropsICMP(t *testing.T) {
+func TestAddIP_IPv6_MixedICMPAndTCP_WritesBoth(t *testing.T) {
 	fw, mocks := newTestFirewall()
 
 	added, err := fw.AddIP(net.ParseIP("2001:db8::1"), config.ActionAllow, []config.Port{
@@ -742,70 +746,25 @@ func TestAddIP_IPv6_MixedICMPAndTCP_DropsICMP(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, added)
-
 	require.Len(t, mocks["cidrsV6"].updates, 1)
-	lpmVal := mocks["cidrsV6"].updates[0].value.(*bpf.TcBpfLpmVal)
-	assert.Equal(t, uint8(1), lpmVal.PortSpecific, "mixed rule stays port-specific after ICMP filter")
-
-	require.Len(t, mocks["portsV6"].updates, 1, "only the TCP entry should be written")
-	pKey := mocks["portsV6"].updates[0].key.(*bpf.TcBpfRulePortKeyV6)
-	assert.Equal(t, uint16(443), pKey.Port)
-	assert.Equal(t, protoTCP, pKey.Proto)
+	assert.Equal(t, uint8(1), mocks["cidrsV6"].updates[0].value.(*bpf.TcBpfLpmVal).PortSpecific)
+	require.Len(t, mocks["portsV6"].updates, 2, "the ICMP and the TCP entry")
 }
 
-func TestUpdateAllowlistTC_HostnameResolvedToV6_ICMPOnly_NoV6Writes(t *testing.T) {
+func TestUpdateAllowlistTC_HostnameResolvedToV6_ICMPOnly_WritesV6(t *testing.T) {
 	fw, mocks := newTestFirewall()
-
 	rules := []config.Rule{
 		{Type: config.RuleTypeHostname, Value: "v6only.example", Ports: []config.Port{config.PortICMP}, Action: config.ActionAllow},
 	}
-
 	cm := config.NewConfigManager()
-	err := cm.LoadConfigFromRules(rules, config.ActionDeny)
-	require.NoError(t, err)
-
+	require.NoError(t, cm.LoadConfigFromRules(rules, config.ActionDeny))
 	cm.UpdateDNSMapping("v6only.example", "2001:db8::1")
-
-	err = cm.LoadConfigFromRules(rules, config.ActionDeny)
-	require.NoError(t, err)
-
-	err = fw.UpdateAllowlistTC(cm)
-	require.NoError(t, err)
-
-	assert.Empty(t, mocks["cidrsV6"].updates, "ICMP-only hostname with v6 resolution must not write v6 LPM")
-	assert.Empty(t, mocks["portsV6"].updates, "ICMP-only hostname with v6 resolution must not write v6 port map")
-}
-
-func TestUpdateAllowlistTC_HostnameResolvedToV6_MixedPorts_FiltersICMP(t *testing.T) {
-	fw, mocks := newTestFirewall()
-
-	rules := []config.Rule{
-		{Type: config.RuleTypeHostname, Value: "mixed.example", Ports: []config.Port{
-			config.PortICMP,
-			{Port: 443, Protocol: config.ProtocolTCP},
-		}, Action: config.ActionAllow},
-	}
-
-	cm := config.NewConfigManager()
-	err := cm.LoadConfigFromRules(rules, config.ActionDeny)
-	require.NoError(t, err)
-
-	cm.UpdateDNSMapping("mixed.example", "2001:db8::1")
-
-	err = cm.LoadConfigFromRules(rules, config.ActionDeny)
-	require.NoError(t, err)
-
-	err = fw.UpdateAllowlistTC(cm)
-	require.NoError(t, err)
+	require.NoError(t, cm.LoadConfigFromRules(rules, config.ActionDeny))
+	require.NoError(t, fw.UpdateAllowlistTC(cm))
 
 	require.Len(t, mocks["cidrsV6"].updates, 1)
-	lpmVal := mocks["cidrsV6"].updates[0].value.(*bpf.TcBpfLpmVal)
-	assert.Equal(t, uint8(1), lpmVal.PortSpecific)
-
-	require.Len(t, mocks["portsV6"].updates, 1, "only the TCP entry should be written for v6")
-	pKey := mocks["portsV6"].updates[0].key.(*bpf.TcBpfRulePortKeyV6)
-	assert.Equal(t, uint16(443), pKey.Port)
-	assert.Equal(t, protoTCP, pKey.Proto)
+	require.Len(t, mocks["portsV6"].updates, 1)
+	assert.Equal(t, protoICMP, mocks["portsV6"].updates[0].key.(*bpf.TcBpfRulePortKeyV6).Proto)
 }
 
 // --- issue #71: shared-IP all-ports + port-specific accounting ---

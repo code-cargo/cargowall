@@ -744,13 +744,13 @@ static __always_inline int origin_handle_v6(struct __sk_buff *skb, __u8 mode) {
         // of the LOCAL classes (lo device / bridge-local) — same carve-out
         // and evaluation-order rationale as the IPv4 handler.
         __u8 carve_out = origin_carved_v6(skb, dst_ip6, nexthdr);
-        if (carve_out) {
-            // An unjoinable local-only record is not emitted — see the v4
-            // handler. ICMPv6 to anywhere else stays in: its denials DO
-            // join at TC, as ICMP's do (proto 0 asks the local classes).
-            if (nexthdr != IPPROTO_ICMPV6 || origin_carved_v6(skb, dst_ip6, 0))
-                emit = 0;
-        } else {
+        if (carve_out && nexthdr != IPPROTO_ICMPV6) {
+            // A LOCAL carve: an unjoinable record is not emitted — see the
+            // v4 handler. ICMPv6 stays out of this, as ICMP does there: its
+            // denials off the host DO join at TC.
+            emit = 0;
+        }
+        if (!carve_out) {
             if (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP) {
                 // cw_tc_egress protocol-gate parity — see the v4 handler.
                 // ICMPv6 is a carve-out class above, as ICMP is.

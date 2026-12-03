@@ -277,3 +277,44 @@ func TestOriginRecordsICMPv6(t *testing.T) {
 		}
 	}
 }
+
+// A local destination (here a bridge's subnet) is carved from this hook's
+// verdict whatever the protocol, and its record is left out: TC is not on
+// the bridge, so nothing would join it. ICMP and ICMPv6 are carved whether
+// or not the destination is local, and recorded in both families, since TC
+// judges them and its event joins the record.
+func TestOriginLocalCarveRecordsICMPOnly(t *testing.T) {
+	objs := loadOriginObjects(t)
+	setOriginMode(t, objs, originModeEnforce)
+	require.NoError(t, objs.MapLocalNets.Put(
+		OriginBpfLpmKey{Prefixlen: 24, Ip: ipToU32("10.99.7.0")}, uint8(1)))
+	p := netip.MustParsePrefix("fd00:77::/64")
+	require.NoError(t, objs.MapLocalNetsV6.Put(
+		OriginBpfLpmKeyV6{Prefixlen: uint32(p.Bits()), Ip: p.Addr().As16()}, uint8(1)))
+	rd, err := ringbuf.NewReader(objs.MapOriginEvents)
+	require.NoError(t, err)
+	t.Cleanup(func() { rd.Close() })
+	for _, c := range []struct {
+		name string
+		pkt  []byte
+		// recorded is the protocol of the one record expected, 0 for none.
+		recorded uint8
+	}{
+		{"IPv4 TCP", craftIPv4TCP(t, "10.99.7.3", 443), 0},
+		{"IPv4 ICMP", craftIPv4ICMP(t, "10.99.7.3"), ipprotoICMP},
+		{"IPv6 TCP", craftIPv6TCP(t, "fd00:77::3", 443), 0},
+		{"IPv6 ICMPv6", craftICMPv6To(t, "fd00:77::3", 128, 0, nil), ipprotoICMPv6},
+	} {
+		ret, err := objs.CwCgEgress.Run(&ebpf.RunOptions{Data: c.pkt})
+		require.NoError(t, err)
+		require.Equal(t, uint32(1), ret, "%s: carved, so never denied here", c.name)
+		recs := collectOriginRecords(t, rd, 300*time.Millisecond)
+		if c.recorded == 0 {
+			require.Empty(t, recs, c.name)
+			continue
+		}
+		require.Len(t, recs, 1, c.name)
+		require.Equal(t, c.recorded, recs[0].IpProto, c.name)
+		require.Equal(t, uint8(originVerdictNone), recs[0].Verdict, "%s: no verdict from this hook", c.name)
+	}
+}

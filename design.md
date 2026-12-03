@@ -185,7 +185,7 @@ flowchart TD
     IsICMPv6{ICMPv6?}
     LinkPasses{"Link-local dst, or<br/>NDP (133-137) to a dst<br/>in map_onlink_v6?"}
     AllowICMP([Allow<br/>TC_ACT_OK])
-    JudgeICMP["Rules under the ICMP key<br/>(port 0), as IPv4 ICMP;<br/>denied: protocol-block event<br/>with icmp6_detail"]
+    JudgeICMP{"Allowed by the rules<br/>under the ICMP key<br/>(port 0), as IPv4 ICMP?"}
     IsTCPUDP{TCP/UDP?}
     BlockProto[Emit Protocol Block Event]
     BlockShot([Block<br/>TC_ACT_SHOT])
@@ -211,6 +211,8 @@ flowchart TD
     IsICMPv6 -->|Yes| LinkPasses
     LinkPasses -->|Yes| AllowICMP
     LinkPasses -->|No| JudgeICMP
+    JudgeICMP -->|Yes| AllowICMP
+    JudgeICMP -->|"No: the event carries<br/>icmp6_detail"| BlockProto
     IsICMPv6 -->|No| IsTCPUDP
     IsTCPUDP -->|Other| BlockProto
     BlockProto --> BlockShot

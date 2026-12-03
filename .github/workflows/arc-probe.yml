@@ -45,7 +45,7 @@ jobs:
 
       # Audit mode: this probes shared infrastructure, so it blocks nothing.
       - name: Start CargoWall (audit)
-        uses: code-cargo/cargowall-action@774b6a0104ea0f4afda46c16d60e9c7f24f1c6fc # main, v2.0.0-rc.17
+        uses: code-cargo/cargowall-action@186e33226876c6e2491ac384394a66210fd8e959 # main, v2.0.0-rc.18
         with:
           mode: audit
           offline: 'true'

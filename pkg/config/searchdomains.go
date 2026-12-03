@@ -20,8 +20,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-
-	"golang.org/x/net/publicsuffix"
 )
 
 // Operator search domains: normalization and classification, shared by
@@ -177,11 +175,12 @@ func classifySearchDomain(d string) (searchDomainClass, error) {
 			}
 		}
 	}
-	// publicsuffix.PublicSuffix returns the longest known public suffix
-	// for the input. If the user's suffix IS that public suffix, they're
-	// trying to use a TLD-equivalent as a bypass — reject, unless nobody
-	// can register a name under it.
-	if eTLD, _ := publicsuffix.PublicSuffix(bare); eTLD == bare && !specialUseSuffixes[bare] {
+	// A search domain that is itself a public suffix is a TLD-equivalent
+	// used as a bypass: refused. isPublicSuffix leaves out a suffix nobody
+	// can register a name under (specialUseSuffixes). Single labels never
+	// get here: the two-label check above refuses them all, "lan" and
+	// "com" alike, where isPublicSuffix would pass the first.
+	if isPublicSuffix(bare) {
 		return searchDomainPublicSuffix, fmt.Errorf("search domain %q is a public suffix (per Mozilla PSL); use a more specific private suffix", d)
 	}
 	return searchDomainOK, nil

@@ -86,7 +86,7 @@ type StartCmd struct {
 	Config    string `help:"Path to configuration file (default /etc/cargowall/config.json). Whenever it is the configuration that applies, a file named here must be there, and a file here or at the default path that doesn't load refuses startup. In CI mode, naming a file here beside the environment configuration (CARGOWALL_DEFAULT_ACTION and the rest) refuses startup too" env:"CARGOWALL_CONFIG"`
 	Interface string `help:"Network interface to attach to (auto-detect if empty)" env:"CARGOWALL_INTERFACE"`
 
-	Token  string `help:"codecargo token" env:"CODECARGO_AUTH_TOKEN"`
+	Token  string `help:"Bearer token for the CodeCargo API, the CI job's OIDC token. Give it in the environment rather than as a flag" env:"CODECARGO_AUTH_TOKEN"`
 	ApiUrl string `help:"CodeCargo API URL to fetch policy from" name:"api-url" env:"CARGOWALL_API_URL"`
 	JobKey string `help:"CI job key for job-level policy resolution" name:"job-key" env:"CARGOWALL_JOB_KEY"`
 
@@ -119,7 +119,7 @@ type StartCmd struct {
 
 	// CI presets — bundles the orthogonal flags below with sensible defaults
 	// for the named CI environment.
-	GithubAction bool `help:"Run in GitHub Actions mode (preset: enables DNS redirect, Docker DNS interception, query filtering, cache pre-population, cloud metadata auto-allow, GitHub hosts auto-allow)" default:"false" env:"CARGOWALL_GITHUB_ACTION"`
+	GithubAction bool `help:"Run in GitHub Actions mode (preset: enables DNS redirect, Docker DNS interception, query filtering, cache pre-population, cloud metadata auto-allow, GitHub hosts auto-allow and step attribution, and raises --container-egress from off to observe)" default:"false" env:"CARGOWALL_GITHUB_ACTION"`
 	GitlabCI     bool `help:"Run in GitLab CI mode (preset: enables DNS redirect, Docker DNS interception, query filtering, cache pre-population, cloud metadata auto-allow, GitLab hosts auto-allow)" name:"gitlab-ci" default:"false" env:"CARGOWALL_GITLAB_CI"`
 
 	// Orthogonal CI plumbing flags — usable on any CI system (or standalone).
@@ -129,7 +129,7 @@ type StartCmd struct {
 	DNSQueryFiltering      bool `help:"Filter DNS queries against the firewall policy (blocks DNS tunneling)" default:"false" env:"CARGOWALL_DNS_QUERY_FILTERING"`
 	PrepopulateDNSCache    bool `help:"Pre-populate the BPF allowlist from the systemd-resolved cache and reverse-DNS existing connections at startup" default:"false" env:"CARGOWALL_PREPOPULATE_DNS_CACHE"`
 	AutoAllowCloudMetadata bool `help:"Auto-allow cloud metadata endpoints (AWS / Azure / GCP, auto-detected; override with CARGOWALL_CLOUD_PROVIDER=aws|azure|gcp)" default:"false" env:"CARGOWALL_AUTO_ALLOW_CLOUD_METADATA"`
-	AutoAllowGitHubHosts   bool `help:"Auto-allow GitHub service hostnames (github.com, *.githubusercontent.com, etc.) and discover ACTIONS_* runtime URLs" default:"false" env:"CARGOWALL_AUTO_ALLOW_GITHUB_HOSTS"`
+	AutoAllowGitHubHosts   bool `help:"Auto-allow GitHub service hostnames (github.com, *.githubusercontent.com, etc.) and discover ACTIONS_* runtime URLs. Accepted only as --auto-allow-git-hub-hosts before 2.0.0, a spelling that still works" name:"auto-allow-github-hosts" default:"false" aliases:"auto-allow-git-hub-hosts" env:"CARGOWALL_AUTO_ALLOW_GITHUB_HOSTS"`
 	AutoAllowGitlabHosts   bool `help:"Auto-allow GitLab service hostnames (gitlab.com, registry.gitlab.com, etc.) and discover CI_* runtime URLs" default:"false" env:"CARGOWALL_AUTO_ALLOW_GITLAB_HOSTS"`
 
 	// Step attribution (GitHub Actions per-step audit)

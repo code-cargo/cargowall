@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"regexp"
 	"testing"
 
 	"github.com/alecthomas/kong"
@@ -550,4 +552,79 @@ func TestStartCmd_ApiFailureMode_InvalidRejected(t *testing.T) {
 	err := cmd.AfterApply()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "api-failure-mode")
+}
+
+// The parser used to derive this flag's name from the field's, which splits
+// "GitHub" in two, so only --auto-allow-git-hub-hosts was accepted while the
+// README named --auto-allow-github-hosts. Both are accepted now.
+func TestStartCmd_AutoAllowGitHubHostsNames(t *testing.T) {
+	parse := func(args ...string) *CLI {
+		cli := &CLI{}
+		parser, err := kong.New(cli, kong.Vars{"version": "test"})
+		require.NoError(t, err)
+		_, err = parser.Parse(append([]string{"start", "--dns-upstream", "8.8.8.8:53"}, args...))
+		require.NoError(t, err)
+		return cli
+	}
+	assert.False(t, parse().Start.AutoAllowGitHubHosts)
+	assert.True(t, parse("--auto-allow-github-hosts").Start.AutoAllowGitHubHosts)
+	assert.True(t, parse("--auto-allow-git-hub-hosts").Start.AutoAllowGitHubHosts)
+
+	t.Setenv("CARGOWALL_AUTO_ALLOW_GITHUB_HOSTS", "true")
+	assert.True(t, parse().Start.AutoAllowGitHubHosts)
+}
+
+// start and summary read the API token from the same variable, so a launcher
+// can hand it to either without a flag.
+func TestTokenFromEnvironment(t *testing.T) {
+	t.Setenv("CODECARGO_AUTH_TOKEN", "from-env")
+	parse := func(args ...string) *CLI {
+		cli := &CLI{}
+		parser, err := kong.New(cli, kong.Vars{"version": "test"})
+		require.NoError(t, err)
+		_, err = parser.Parse(args)
+		require.NoError(t, err)
+		return cli
+	}
+	assert.Equal(t, "from-env", parse("start", "--dns-upstream", "8.8.8.8:53").Start.Token)
+	assert.Equal(t, "from-env", parse("summary", "--audit-log", "audit.json", "--steps", "[]").Summary.Token)
+	assert.Equal(t, "from-flag",
+		parse("summary", "--audit-log", "audit.json", "--steps", "[]", "--token", "from-flag").Summary.Token)
+}
+
+// Every flag the README's table names is one `cargowall start` accepts, bound
+// to the variable the table gives it. A name the parser derives is not always
+// the name a reader would write.
+func TestReadmeFlagTableMatchesParser(t *testing.T) {
+	readme, err := os.ReadFile("../README.md")
+	require.NoError(t, err)
+	parser, err := kong.New(&CLI{}, kong.Vars{"version": "test"})
+	require.NoError(t, err)
+
+	envs := map[string][]string{}
+	for _, f := range parser.Model.Flags {
+		envs["--"+f.Name] = f.Envs
+	}
+	for _, node := range parser.Model.Children {
+		if node.Name != "start" {
+			continue
+		}
+		for _, f := range node.Flags {
+			envs["--"+f.Name] = f.Envs
+		}
+	}
+
+	rows := regexp.MustCompile("(?m)^\\| `(--[a-z0-9-]+)` \\| (?:`([A-Z0-9_]+)`|—) \\|").
+		FindAllStringSubmatch(string(readme), -1)
+	require.NotEmpty(t, rows, "the README's flag table was not found")
+	for _, row := range rows {
+		flag, env := row[1], row[2]
+		bound, ok := envs[flag]
+		if !assert.True(t, ok, "the README names %s, which cargowall start doesn't accept", flag) {
+			continue
+		}
+		if env != "" {
+			assert.Contains(t, bound, env, "the README gives %s the variable %s", flag, env)
+		}
+	}
 }

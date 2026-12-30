@@ -51,7 +51,7 @@ type SummaryCmd struct {
 
 	// API push flags (optional — skip API push if api-url is not set)
 	ApiUrl        string `help:"CodeCargo API URL for pushing results" name:"api-url"`
-	Token         string `help:"OIDC bearer token for API authentication. Give it in the environment rather than as a flag" env:"CODECARGO_AUTH_TOKEN"`
+	Token         string `help:"OIDC bearer token for API authentication, current when summary runs: one obtained when the job started may have expired. Give it in the environment rather than as a flag" env:"CODECARGO_AUTH_TOKEN"`
 	JobName       string `help:"GitHub Actions job name" name:"job-name"`
 	JobKey        string `help:"GitHub Actions job key (github.job)" name:"job-key"`
 	Mode          string `help:"CargoWall mode (enforce/audit)"`

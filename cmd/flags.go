@@ -86,7 +86,7 @@ type StartCmd struct {
 	Config    string `help:"Path to configuration file (default /etc/cargowall/config.json). Whenever it is the configuration that applies, a file named here must be there, and a file here or at the default path that doesn't load refuses startup. In CI mode, naming a file here beside the environment configuration (CARGOWALL_DEFAULT_ACTION and the rest) refuses startup too" env:"CARGOWALL_CONFIG"`
 	Interface string `help:"Network interface to attach to (auto-detect if empty)" env:"CARGOWALL_INTERFACE"`
 
-	Token  string `help:"Bearer token for the CodeCargo API, the CI job's OIDC token. Give it in the environment rather than as a flag" env:"CODECARGO_AUTH_TOKEN"`
+	Token  string `help:"Bearer token for the policy fetch from --api-url, which only a CI preset makes: in CI, the job's OIDC token. Give it in the environment rather than as a flag; sudo passes the variable on only when --preserve-env names it" env:"CODECARGO_AUTH_TOKEN"`
 	ApiUrl string `help:"CodeCargo API URL to fetch policy from" name:"api-url" env:"CARGOWALL_API_URL"`
 	JobKey string `help:"CI job key for job-level policy resolution" name:"job-key" env:"CARGOWALL_JOB_KEY"`
 

@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/alecthomas/kong"
@@ -558,6 +559,10 @@ func TestStartCmd_ApiFailureMode_InvalidRejected(t *testing.T) {
 // "GitHub" in two, so only --auto-allow-git-hub-hosts was accepted while the
 // README named --auto-allow-github-hosts. Both are accepted now.
 func TestStartCmd_AutoAllowGitHubHostsNames(t *testing.T) {
+	// The flag's default is asserted below, so neither its own variable nor
+	// the preset that turns it on may reach the parser from the caller.
+	t.Setenv("CARGOWALL_AUTO_ALLOW_GITHUB_HOSTS", "false")
+	t.Setenv("CARGOWALL_GITHUB_ACTION", "false")
 	parse := func(args ...string) *CLI {
 		cli := &CLI{}
 		parser, err := kong.New(cli, kong.Vars{"version": "test"})
@@ -589,15 +594,22 @@ func TestTokenFromEnvironment(t *testing.T) {
 	assert.Equal(t, "from-env", parse("start", "--dns-upstream", "8.8.8.8:53").Start.Token)
 	assert.Equal(t, "from-env", parse("summary", "--audit-log", "audit.json", "--steps", "[]").Summary.Token)
 	assert.Equal(t, "from-flag",
+		parse("start", "--dns-upstream", "8.8.8.8:53", "--token", "from-flag").Start.Token)
+	assert.Equal(t, "from-flag",
 		parse("summary", "--audit-log", "audit.json", "--steps", "[]", "--token", "from-flag").Summary.Token)
 }
 
-// Every flag the README's table names is one `cargowall start` accepts, bound
-// to the variable the table gives it. A name the parser derives is not always
-// the name a reader would write.
+// Every row of the README's flag table names a flag `cargowall start`
+// accepts, bound to the variable the row gives it, or to none where the row
+// gives none. A name the parser derives is not always the name a reader
+// would write. A row the test cannot read fails it, so no row goes unchecked.
 func TestReadmeFlagTableMatchesParser(t *testing.T) {
 	readme, err := os.ReadFile("../README.md")
 	require.NoError(t, err)
+	// The table is the rows under this header, up to the first line that is
+	// not a row: another command's table elsewhere in the README is not this one.
+	_, table, found := strings.Cut(string(readme), "| Flag | Env | Purpose |\n|---|---|---|\n")
+	require.True(t, found, "the README's flag table was not found")
 	parser, err := kong.New(&CLI{}, kong.Vars{"version": "test"})
 	require.NoError(t, err)
 
@@ -614,17 +626,28 @@ func TestReadmeFlagTableMatchesParser(t *testing.T) {
 		}
 	}
 
-	rows := regexp.MustCompile("(?m)^\\| `(--[a-z0-9-]+)` \\| (?:`([A-Z0-9_]+)`|—) \\|").
-		FindAllStringSubmatch(string(readme), -1)
-	require.NotEmpty(t, rows, "the README's flag table was not found")
-	for _, row := range rows {
+	// A row is a flag, then one variable or a dash for none.
+	rowPattern := regexp.MustCompile("^\\| `(--[a-z0-9-]+)` \\| (?:`([A-Z0-9_]+)`|—) \\|")
+	rows := 0
+	for _, line := range strings.Split(table, "\n") {
+		if !strings.HasPrefix(line, "|") {
+			break
+		}
+		rows++
+		row := rowPattern.FindStringSubmatch(line)
+		if !assert.NotNil(t, row, "a row of the README's flag table is not a flag and its variable: %.80s", line) {
+			continue
+		}
 		flag, env := row[1], row[2]
 		bound, ok := envs[flag]
 		if !assert.True(t, ok, "the README names %s, which cargowall start doesn't accept", flag) {
 			continue
 		}
-		if env != "" {
+		if env == "" {
+			assert.Empty(t, bound, "the README gives %s no variable", flag)
+		} else {
 			assert.Contains(t, bound, env, "the README gives %s the variable %s", flag, env)
 		}
 	}
+	require.NotZero(t, rows, "the README's flag table has no rows")
 }
